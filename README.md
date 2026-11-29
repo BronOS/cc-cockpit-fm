@@ -52,9 +52,12 @@ Plain JavaScript, no build step. `npm test` runs the unit tests (node:test, no d
   second moves a content item to title + preview at once, and a preview request that times out twice is "no line"
   (`timeout`) for that rev, so one item never holds the queue; other items are worked while it waits. Paused is
   checked right before every request.
-- **Sender names** with letters outside the Latin script (Cyrillic, Greek, ...) go to the model as "Sender A",
-  "Sender B" and are put back in the line. Measured on macOS 27.2.1: asked to start its line with a Cyrillic or
-  Greek name under the JSON schema, the model never answers (Latin, accented and Chinese names were fine).
+- **Sender names** in Cyrillic or Greek go to the model in Latin letters by a fixed table (Олег as Oleg, Дмитрий
+  Орлов as Dmitrii Orlov, Νίκος as Nikos), and each such word in the line is put back as written, so a shortened
+  name ("Dmitrii") comes back too. A word the item already holds in Latin (another sender called Oleg) is not put
+  back alone, and stays readable Latin. Japanese kana and Thai names go as written (measured: the model writes
+  them as given). Chinese and kanji names keep a placeholder: raw, they hang the model when the text is Russian. Names in other non-Latin scripts go as "Sender A", "Sender B" and are put back whole. Measured on macOS 27.2.1: asked to start its line with a Cyrillic, Greek, Georgian or Devanagari name
+  under the JSON schema, the model never answers (Latin names answer in about 1 s).
 - **Content**: each part is cut to 10,000 characters, then the thread to 50,000 (the oldest parts go, never the
   first or the newest). A source with nothing to read (`parts: []`) gets its line from title + preview at once;
   with pictures that line still counts as content (the model saw them), so turning the source's sharing off
@@ -117,7 +120,10 @@ picture or the model's own error text. A failed call of another plugin is logged
   socket folder, so nobody can reach it, but not the process: `pkill -f 'fm serve --socket'` ends it. Read from
   the host's code (`src/host/shutdown.ts`), not run.
 - **A request that hangs costs up to 60 s** before FM restarts fm serve; the queue waits that long (one request at
-  a time). Other non-Latin scripts than Cyrillic and Greek were not measured; their names get placeholders anyway.
+  a time). The model also hangs on some Latin names with some texts (measured: a Russian preview with "Ivan
+  Petrov" or "Dmitrii Orlov" hangs, with "Dmitry Orlov" or "John Smith" it answers): such an item ends as
+  `noLine.timeout` after two timeouts. The model may shorten a placeholder ("A" for "Sender A"), which then
+  stays in the line.
 
 ## Tests
 

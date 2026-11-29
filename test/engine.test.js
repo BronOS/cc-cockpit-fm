@@ -288,8 +288,9 @@ test('stale: an item that moves on while the answer is being written to the cach
 })
 
 // The real fm serve (macOS 27.2.1) never answers a request whose model must write a Cyrillic or Greek sender's
-// name under the JSON schema, and stays wedged afterwards: this fake does the same for a Cyrillic name.
-const CYR = new RegExp(`[${String.fromCharCode(0x400)}-${String.fromCharCode(0x4ff)}]`)
+// name under the JSON schema, and stays wedged afterwards: this fake does the same for a Cyrillic or Greek name.
+// Like the real model it also shortens a name to one word (it wrote "A" for "Sender A"): here the last word.
+const CYR = new RegExp(`[${String.fromCharCode(0x370)}-${String.fromCharCode(0x4ff)}]`)
 function namingFm() {
   const fm = fakeFm()
   fm.chat = (body) => {
@@ -297,19 +298,19 @@ function namingFm() {
     const m = /(?:\nFrom: |\n\[)([^,\]\n]+)/.exec(t)
     const who = m ? m[1].replace(' (you)', '') : 'Someone'
     if (CYR.test(who)) return { hang: true }
-    return lineAnswer(`${who} asks you to confirm the deploy.`, true)
+    return lineAnswer(`${who.split(' ').pop()} asks you to confirm the deploy.`, true)
   }
   return fm
 }
 
-test('names: a Cyrillic sender gets a line with the name as written (the model only sees a placeholder)', async () => {
-  const oleg = String.fromCharCode(0x41e, 0x43b, 0x435, 0x433)
-  const mail = fakeSource('acme.mail', [item('a', 'r1', 30, { from: { name: oleg } })], { content: () => ({ rev: 'r1', parts: [{ from: oleg, text: 'Can you confirm the deploy?' }] }) })
+test('names: a Cyrillic sender gets a line with the name as written, even when the model shortens it', async () => {
+  const oleg = 'Олег'
+  const mail = fakeSource('acme.mail', [item('a', 'r1', 30, { from: { name: oleg } })], { content: () => ({ rev: 'r1', parts: [{ from: 'Дмитрий Орлов', text: 'Can you confirm the deploy?' }] }) })
   const chat = fakeSource('acme.chat', [item('b', 'r1', 20, { from: { name: oleg } })], { features: [] })
   const w = makeWindow({ fm: namingFm(), sources: [mail, chat] })
   await w.collect()
   await until(() => w.annotations().length === 2, 'both lines')
-  assert.deepEqual(w.annotations().map((a) => a.line), [`${oleg} asks you to confirm the deploy.`, `${oleg} asks you to confirm the deploy.`])
+  assert.deepEqual(w.annotations().map((a) => a.line), ['Орлов asks you to confirm the deploy.', `${oleg} asks you to confirm the deploy.`])
   w.dispose()
 })
 

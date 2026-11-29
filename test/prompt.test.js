@@ -129,9 +129,9 @@ test('answer: a 200 that is not JSON or has no choice or message is a glitch of 
   }
 })
 
-test('names: a sender name with letters outside the Latin script goes to the model as a placeholder, and comes back in the line', () => {
-  const oleg = String.fromCharCode(0x41e, 0x43b, 0x435, 0x433)
-  const nikos = String.fromCharCode(0x39d, 0x3af, 0x3ba, 0x3bf, 0x3c2)
+test('names: a sender name in another non-Latin script (Georgian, Devanagari) goes to the model as a placeholder, and comes back in the line', () => {
+  const oleg = String.fromCharCode(0x10d2, 0x10d8, 0x10dd, 0x10e0, 0x10d2, 0x10d8) // Georgian
+  const nikos = String.fromCharCode(0x930, 0x93e, 0x939, 0x941, 0x932) // Devanagari
   const input = { title: 'Deploy', parts: [{ from: oleg, text: 'Can you confirm?' }, { from: 'José Müller', text: 'Yes' }, { from: nikos, self: true, text: 'And me?' }] }
   const text = userText(p.requestBody(input))
   assert.ok(!text.includes(oleg) && !text.includes(nikos), text)
@@ -147,8 +147,8 @@ test('names: a sender name with letters outside the Latin script goes to the mod
 })
 
 test('names: placeholders never collide with text or names in the item, and come back whole and in one pass', () => {
-  const oleg = String.fromCharCode(0x41e, 0x43b, 0x435, 0x433)
-  const nikos = String.fromCharCode(0x39d, 0x3af, 0x3ba, 0x3bf, 0x3c2)
+  const oleg = String.fromCharCode(0x10d2, 0x10d8, 0x10dd, 0x10e0, 0x10d2, 0x10d8) // Georgian
+  const nikos = String.fromCharCode(0x930, 0x93e, 0x939, 0x941, 0x932) // Devanagari
   // A real sender called "Sender A", and mail text naming "Sender AB" and "Sender B".
   const input = { title: 'Deploy', parts: [{ from: 'Sender A', text: 'ping Sender AB and Sender B' }, { from: oleg, text: 'Yes' }, { from: `Sender D ${nikos}`, text: 'Me too' }, { from: nikos, text: 'And me' }] }
   const names = p.senderNames(input)
@@ -162,7 +162,7 @@ test('names: placeholders never collide with text or names in the item, and come
 })
 
 test('names: the line is restored before it is cut, so a name near the end is never left as a cut placeholder', () => {
-  const oleg = String.fromCharCode(0x41e, 0x43b, 0x435, 0x433)
+  const oleg = String.fromCharCode(0x10d2, 0x10d8, 0x10dd, 0x10e0, 0x10d2, 0x10d8) // Georgian
   const input = { title: 'T', parts: [{ from: oleg, text: 'x' }] }
   const ph = p.senderNames(input).get(oleg)
   const a = p.answerOf(200, lineAnswer(`${'w'.repeat(190)} ${ph} asks.`).json, (raw) => p.restoreNames(raw, input))
@@ -171,7 +171,7 @@ test('names: the line is restored before it is cut, so a name near the end is ne
 })
 
 test('names: the line is cleaned before names are restored (a placeholder split by odd spacing still comes back)', () => {
-  const oleg = String.fromCharCode(0x41e, 0x43b, 0x435, 0x433)
+  const oleg = String.fromCharCode(0x10d2, 0x10d8, 0x10dd, 0x10e0, 0x10d2, 0x10d8) // Georgian
   const input = { title: 'T', parts: [{ from: oleg, text: 'x' }] }
   const ph = p.senderNames(input).get(oleg)
   const [w1, w2] = ph.split(' ')
@@ -182,10 +182,79 @@ test('names: the line is cleaned before names are restored (a placeholder split 
 })
 
 test('names: an underscore or a combining mark next to a placeholder makes it part of a longer word, left alone', () => {
-  const oleg = String.fromCharCode(0x41e, 0x43b, 0x435, 0x433)
+  const oleg = String.fromCharCode(0x10d2, 0x10d8, 0x10dd, 0x10e0, 0x10d2, 0x10d8) // Georgian
   const input = { title: 'T', parts: [{ from: oleg, text: 'x' }] }
   const ph = p.senderNames(input).get(oleg)
   for (const word of [`${ph}_2`, `_${ph}`, `${ph}${String.fromCharCode(0x301)}`]) assert.equal(p.restoreNames(`${word} asks.`, input), `${word} asks.`)
+})
+
+const RU = { oleg: 'Олег', dmitrii: 'Дмитрий', orlov: 'Орлов', nikos: 'Νίκος' }
+
+test('names: Cyrillic and Greek sender names go to the model in Latin letters by a fixed table; the text stays as written', () => {
+  assert.equal(p.transliterate('Олег'), 'Oleg')
+  assert.equal(p.transliterate('Дмитрий'), 'Dmitrii')
+  assert.equal(p.transliterate('Νίκος'), 'Nikos')
+  assert.equal(p.transliterate('Щукин'), 'Shchukin')
+  assert.equal(p.transliterate('Юлия'), 'Iuliia')
+  assert.equal(p.transliterate('ЖУК'), 'ZHUK')
+  assert.equal(p.transliterate('Γιώργος'), 'Giorgos')
+  assert.equal(p.transliterate('Παπαδόπουλος'), 'Papadopoulos')
+  const input = { title: 'Счёт 5512', parts: [{ from: `${RU.dmitrii} ${RU.orlov}`, text: 'Утвердите, пожалуйста, счёт до четверга.' }, { from: RU.nikos, self: true, text: 'OK' }, { from: 'José Müller', text: 'Yes' }] }
+  const text = userText(p.requestBody(input))
+  assert.match(text, /\[Dmitrii Orlov\]\nУтвердите, пожалуйста, счёт до четверга\./)
+  assert.match(text, /\[Nikos \(you\)\]/)
+  assert.match(text, /\[José Müller\]/)
+  assert.match(text, /^Title: Счёт 5512\n/)
+  assert.ok(!text.includes(RU.dmitrii) && !text.includes(RU.nikos), text)
+  assert.match(userText(p.requestBody({ title: 'T', preview: 'x', from: RU.oleg })), /\nFrom: Oleg\n/)
+})
+
+test('names: the line is restored per word, so a shortened name, a surname or the full name all come back', () => {
+  const input = { title: 'T', parts: [{ from: `${RU.dmitrii} ${RU.orlov}`, text: 'x' }, { from: RU.nikos, text: 'y' }] }
+  const r = (l) => p.restoreNames(l, input)
+  assert.equal(r('Dmitrii needs to approve invoice 5512.'), `${RU.dmitrii} needs to approve invoice 5512.`)
+  assert.equal(r('Orlov asks; Dmitrii Orlov waits; Nikos too.'), `${RU.orlov} asks; ${RU.dmitrii} ${RU.orlov} waits; ${RU.nikos} too.`)
+  assert.equal(r("Nikos's deploy."), `${RU.nikos}'s deploy.`)
+  // Whole words only; a word left over stays readable Latin.
+  assert.equal(r('Dmitriiev and Olegs ask.'), 'Dmitriiev and Olegs ask.')
+  // Odd spacing inside the full name is cleaned before the restore.
+  assert.equal(p.answerOf(200, lineAnswer('Dmitrii\n Orlov asks.').json, r).line, `${RU.dmitrii} ${RU.orlov} asks.`)
+})
+
+test('names: a transliterated word that the item already holds in Latin (another person) is not restored alone; the full name still is', () => {
+  const input = { title: 'Deploy', parts: [{ from: 'Oleg Smith', text: 'x' }, { from: 'Олег Петров', text: 'y' }] }
+  assert.match(userText(p.requestBody(input)), /\[Oleg Petrov\]/)
+  const r = (l) => p.restoreNames(l, input)
+  assert.equal(r('Oleg asks.'), 'Oleg asks.')
+  assert.equal(r('Petrov asks.'), 'Петров asks.')
+  assert.equal(r('Oleg Petrov asks Oleg Smith.'), 'Олег Петров asks Oleg Smith.')
+  // In any case: the item's "mark" (a word) blocks Марк, a Latin sender "oleg" blocks Олег; a full name still comes back.
+  const mark = { title: 'Invoice', parts: [{ from: 'Марк', text: 'Please mark the invoice paid.' }] }
+  assert.equal(p.restoreNames('Mark the invoice paid.', mark), 'Mark the invoice paid.')
+  const lower = { title: 'T', parts: [{ from: 'oleg', text: 'x' }, { from: 'Олег', text: 'y' }] }
+  assert.equal(p.restoreNames('Oleg asks.', lower), 'Oleg asks.')
+  const full = { title: 'Invoice', parts: [{ from: 'Марк Соколов', text: 'Please mark the invoice paid.' }] }
+  assert.equal(p.restoreNames('Mark Sokolov asks; Mark waits.', full), 'Марк Соколов asks; Mark waits.')
+  // A one-word name whose Latin form is another sender's name has no longer form: it stays Latin.
+  const same = { title: 'T', parts: [{ from: 'Oleg', text: 'x' }, { from: 'Олег', text: 'y' }] }
+  assert.equal(p.restoreNames('Oleg asks.', same), 'Oleg asks.')
+  // Two different Cyrillic words with one transliteration: neither is restored alone.
+  const two = { title: 'T', parts: [{ from: 'Ерин Иван', text: 'x' }, { from: 'Эрин Пётр', text: 'y' }] }
+  assert.equal(p.transliterate('Ерин'), p.transliterate('Эрин'))
+  assert.equal(p.restoreNames('Erin asks; Ivan waits; Erin Petr too.', two), 'Erin asks; Иван waits; Эрин Пётр too.')
+})
+
+test('names: kana and Thai names go to the model as written; Han (Chinese, kanji) and Georgian still get a placeholder', () => {
+  for (const name of ['ターニャ', 'すずき はなこ', 'สมชาย', 'Ann ターニャ']) {
+    const input = { title: 'T', parts: [{ from: name, text: 'x' }] }
+    assert.match(userText(p.requestBody(input)), new RegExp(`\\[${name}\\]`), name)
+    assert.equal(p.senderNames(input).size, 0, name)
+    assert.equal(p.restoreNames(`${name} asks.`, input), `${name} asks.`)
+  }
+  // Measured raw with a Russian text: a Han name hangs the model (王伟, 田中), the placeholder answers.
+  for (const name of ['გიორგი', '王伟', '田中', '鈴木 はなこ']) assert.match(userText(p.requestBody({ title: 'T', parts: [{ from: name, text: 'x' }] })), /\[Sender A\]/, name)
+  // A name mixing such a script with another non-Latin one gets a placeholder.
+  assert.match(userText(p.requestBody({ title: 'T', parts: [{ from: '王 გიორგი', text: 'x' }] })), /\[Sender A\]/)
 })
 
 test('answer: the line is cut at 199 without splitting a surrogate pair; invisible and direction characters go', () => {

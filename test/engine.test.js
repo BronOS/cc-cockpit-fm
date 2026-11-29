@@ -140,8 +140,8 @@ test('content: with the feature, content(id) is read and its parts sent; without
   await until(() => w.annotations().length === 2)
   assert.deepEqual(mail.contentCalls, ['a'])
   assert.deepEqual(chat.contentCalls, [])
-  assert.match(userText(w.fm.requests[0]), /^Title: Title a\n\n\[Dana, .*\]\nFull text of a$/)
-  assert.match(userText(w.fm.requests[1]), /^Title: Title b\n\nSent: [^\n]+\nPreview: Preview of b$/)
+  assert.equal(userText(w.fm.requests[0]), 'Title: Title a\n\n[Dana]\nFull text of a')
+  assert.equal(userText(w.fm.requests[1]), 'Title: Title b\n\nPreview: Preview of b')
   const cached = w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a'))
   assert.equal(cached.basis, 'content')
   w.dispose()
@@ -160,7 +160,7 @@ test('content: a null or wrong-rev answer is retried at 1, 5 and 30 minutes, the
     await until(() => mail.contentCalls.length === i + 2, `retry ${i + 1}`)
   }
   await until(() => w.annotations().length === 1, 'the preview line')
-  assert.match(userText(w.fm.requests[0]), /^Title: Title a\n\nSent: [^\n]+\nPreview: Preview of a$/)
+  assert.equal(userText(w.fm.requests[0]), 'Title: Title a\n\nPreview: Preview of a')
   const cached = w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a'))
   assert.equal(cached.basis, 'preview')
   assert.equal(cached.fallback, true)
@@ -381,12 +381,27 @@ test('timeouts: an item with nothing to read (already title + preview) gets two 
   w.dispose()
 })
 
-test('dates: a preview request says when the item was sent', async () => {
+test('dates: a preview request carries no date (the item\'s time is only for the guard)', async () => {
   const fm = fakeFm()
   const w = makeWindow({ fm, sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
   await w.collect()
   await until(() => w.annotations().length === 1)
-  assert.match(userText(fm.requests[0]), /\nSent: [A-Z][a-z]{2} \d{1,2} [A-Z][a-z]{2} \d{4}, \d\d:\d\d\nPreview: /)
+  assert.equal(userText(fm.requests[0]), 'Title: Title a\n\nPreview: Preview of a')
+  w.dispose()
+})
+
+test('dates: a "tomorrow" in the model\'s line is shown and cached as the real date', async () => {
+  const fm = fakeFm()
+  fm.chat = () => lineAnswer('Dana needs the report by tomorrow.')
+  const time = Date.UTC(2026, 10, 30, 11, 5)
+  const mail = fakeSource('acme.mail', [item('a', 'r1', time)], { content: () => ({ rev: 'r1', parts: [{ from: 'Dana', time, text: 'Report by tomorrow?' }] }) })
+  const w = makeWindow({ fm, sources: [mail] })
+  await w.collect()
+  await until(() => w.annotations().length === 1)
+  const line = w.annotations()[0].line
+  assert.match(line, /^Dana needs the report by (Mon|Tue|Wed) (30 Nov|1 Dec)\.$/)
+  assert.doesNotMatch(line, /tomorrow/)
+  assert.equal(w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a')).line, line)
   w.dispose()
 })
 
@@ -750,7 +765,7 @@ test('share setting: content lines are cleared when the source stops sharing and
   w.set.emit('acme.mail', 'sync', { items: mail.items, state: 'ok' })
   await until(() => w.events('cleared').length === 1, 'cleared')
   await until(() => w.annotations().length === 2, 'the preview line')
-  assert.match(userText(w.fm.requests[1]), /^Title: Title a\n\nSent: [^\n]+\nPreview: Preview of a$/)
+  assert.equal(userText(w.fm.requests[1]), 'Title: Title a\n\nPreview: Preview of a')
   assert.equal(w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a')).basis, 'preview')
   mail.features = ['content']
   w.set.emit('acme.mail', 'sync', { items: mail.items, state: 'ok' })

@@ -21,7 +21,7 @@
 // Logs carry counts and states only: never item text, a line or a picture.
 
 const { contentOf } = require('./content')
-const { requestBody, answerOf, restoreNames } = require('./prompt')
+const { requestBody, answerOf, finishLine } = require('./prompt')
 const { keyOf, realClock, withTimeout, why } = require('./util')
 
 const RETRY_MS = Object.freeze([60000, 5 * 60000, 30 * 60000])
@@ -457,7 +457,7 @@ function createEngine(deps) {
       q.socketFails = 0
       // The model read non-Latin sender names in Latin letters or as placeholders (lib/prompt.js): the real names go back in before
       // the line is cut.
-      const a = answerOf(res.status, res.json, (raw) => restoreNames(raw, input))
+      const a = answerOf(res.status, res.json, (raw) => finishLine(raw, input))
       if (a.kind === 'overflow') {
         if (factor === 1) {
           counters.overflowRetries++

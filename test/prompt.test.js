@@ -1,7 +1,7 @@
 'use strict'
 // The request body, the cut and the answer.
 
-// Messages are stamped in the Mac's own time zone: a fixed one here (UTC+3, no daylight saving), before any Date use.
+// FM counts relative days in the Mac's own time zone: a fixed one here (UTC+3, no daylight saving), before any Date use.
 process.env.TZ = 'Europe/Moscow'
 
 const test = require('node:test')
@@ -39,20 +39,17 @@ test('request: without content, title plus preview, and the item\'s sender when 
 
 test('request: the title is prepended to content and the reader\'s own messages are marked (you)', () => {
   const t = userText(p.requestBody({ title: 'Deploy', parts: [{ from: 'Dana', time: Date.UTC(2026, 10, 29, 9, 5), text: 'Confirm?' }, { self: true, text: 'Yes, Friday.' }] }))
-  assert.match(t, /^Title: Deploy\n\n\[Dana, Sun 29 Nov 2026, 12:05\]\nConfirm\?\n\n\[the reader \(you\)\]\nYes, Friday\.$/)
+  assert.match(t, /^Title: Deploy\n\n\[Dana\]\nConfirm\?\n\n\[the reader \(you\)\]\nYes, Friday\.$/)
 })
 
-test('dates: every message is stamped in local time with its weekday, so a late message is on its own local day', () => {
-  // 21:30 UTC on Sun 29 Nov is 00:30 on Mon 30 Nov here: the UTC stamp read as the day before.
-  const t = userText(p.requestBody({ title: 'Slides', parts: [{ from: 'Dana', time: Date.UTC(2026, 10, 29, 21, 30), text: 'By tomorrow?' }] }))
-  assert.match(t, /\n\[Dana, Mon 30 Nov 2026, 00:30\]\n/)
-  assert.equal(p.stamp(Date.UTC(2026, 0, 4, 6, 7)), 'Sun 4 Jan 2026, 09:07')
-})
-
-test('dates: an item with no content says when it was sent, the same way, when it has a time', () => {
-  const time = Date.UTC(2026, 10, 29, 9, 5)
-  assert.equal(userText(p.requestBody({ title: 'Deploy', from: 'Dana', time, preview: 'Confirm?' })), 'Title: Deploy\n\nFrom: Dana\nSent: Sun 29 Nov 2026, 12:05\nPreview: Confirm?')
-  assert.equal(userText(p.requestBody({ title: 'Deploy', time, preview: 'Confirm?' })), 'Title: Deploy\n\nSent: Sun 29 Nov 2026, 12:05\nPreview: Confirm?')
+test('dates: the model sees no date or time (measured, it copied a stamp as a deadline); the times stay for the guard', () => {
+  const time = Date.UTC(2026, 10, 29, 21, 30)
+  const t = userText(p.requestBody({ title: 'Slides', parts: [{ from: 'Dana', time, text: 'By tomorrow?' }, { self: true, time, text: 'Sure.' }] }))
+  assert.equal(t, 'Title: Slides\n\n[Dana]\nBy tomorrow?\n\n[the reader (you)]\nSure.')
+  assert.equal(userText(p.requestBody({ title: 'Deploy', from: 'Dana', time, preview: 'Confirm?' })), 'Title: Deploy\n\nFrom: Dana\nPreview: Confirm?')
+  assert.doesNotMatch(p.INSTRUCTIONS, /\d{4}|\b(Mon|Tue|Wed|Thu|Fri|Sat|Sun)\b/)
+  // Last, as measured: placed before "No preamble..." the thread case hung fm serve (2 of 2), at the end it answers.
+  assert.match(p.INSTRUCTIONS, /Keep the sender's own words for days and dates, but never write today, tomorrow or yesterday; you may write the weekday or date the message gives\.$/)
 })
 
 test('request: pictures reach the body as data URLs in image_url parts', () => {
@@ -271,6 +268,21 @@ test('names: kana and Thai names go to the model as written; Han (Chinese, kanji
   for (const name of ['გიორგი', '王伟', '田中', '鈴木 はなこ']) assert.match(userText(p.requestBody({ title: 'T', parts: [{ from: name, text: 'x' }] })), /\[Sender A\]/, name)
   // A name mixing such a script with another non-Latin one gets a placeholder.
   assert.match(userText(p.requestBody({ title: 'T', parts: [{ from: '王 გიორგი', text: 'x' }] })), /\[Sender A\]/)
+})
+
+test('dates: today, tonight, tomorrow and yesterday left in a line become the real date, from the newest message\'s local day', () => {
+  const mon = Date.UTC(2026, 10, 30, 11, 5) // Mon 30 Nov 14:05 here
+  assert.equal(p.guardDays("Dana needs the report by tomorrow; yesterday's build broke. Today, tonight.", mon), "Dana needs the report by Tue 1 Dec; Sun 29 Nov's build broke. Mon 30 Nov, Mon 30 Nov evening.")
+  assert.equal(p.guardDays('Dana wants the slides by Tomorrow morning.', Date.UTC(2026, 10, 29, 21, 30)), 'Dana wants the slides by Tue 1 Dec morning.')
+  assert.equal(p.guardDays('Олег просит отчёт до завтра, вчера всё упало, сегодня созвон.', mon), 'Олег просит отчёт до Tue 1 Dec, Sun 29 Nov всё упало, Mon 30 Nov созвон.')
+  // Whole words only; without a date to count from the line stays as the model wrote it.
+  assert.equal(p.guardDays('Tomorrowland todays завтрашний.', mon), 'Tomorrowland todays завтрашний.')
+  assert.equal(p.guardDays('Dana needs it by tomorrow.', null), 'Dana needs it by tomorrow.')
+  // The newest message's day: the last part with a time, or a no-content item's own time.
+  assert.equal(p.newestTime({ parts: [{ time: mon - 3 * 86400000 }, { time: mon }, { self: true }] }), mon)
+  assert.equal(p.newestTime({ preview: 'x', time: mon }), mon)
+  assert.equal(p.newestTime({ parts: [{ text: 'x' }] }), null)
+  assert.equal(p.answerOf(200, lineAnswer('Dana needs it by tomorrow.').json, (raw) => p.finishLine(raw, { parts: [{ from: 'Dana', time: mon, text: 'x' }] })).line, 'Dana needs it by Tue 1 Dec.')
 })
 
 test('answer: the line is cut at 199 without splitting a surrogate pair; invisible and direction characters go', () => {

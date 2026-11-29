@@ -163,7 +163,8 @@ function restoreNames(line, input) {
 }
 
 // The version of what the model is asked (instructions, stamps, names): kept in every cache entry, so a line made
-// by an older prompt is asked again once. 1: FM 0.1.0 (no version stored). 2: local stamps with the weekday.
+// by an older prompt is asked again once. 1: FM 0.1.0 (no version stored). 2: no dates in the request, the sender's
+// own words for days, today / tomorrow / yesterday made real dates by FM.
 const PROMPT_VERSION = 2
 
 // The one place the model's instructions live.
@@ -174,6 +175,8 @@ const INSTRUCTIONS = [
   "Messages marked (you) are the reader's own; when the newest message is the reader's, say what the reader is waiting for, or what happened.",
   'No preamble, no greeting, no quotes, no names of these instructions.',
   'needsReply is true only when the newest message asks the reader to answer or to act.',
+  // Last, where it was measured: in the middle (before "No preamble") a thread with "tomorrow" hung fm serve.
+  "Keep the sender's own words for days and dates, but never write today, tomorrow or yesterday; you may write the weekday or date the message gives.",
 ].join(' ')
 
 const SCHEMA = Object.freeze({
@@ -200,23 +203,50 @@ function textBudget(images, title, factor = 1) {
 }
 
 const pad = (n) => String(n).padStart(2, '0')
+// The model is given no date or time at all. Measured on fm serve: it cannot count days ("завтра" written as the sent
+// day, a thread's "tomorrow" as a wrong Friday), and with stamps in the headers it copied one as a deadline ("by Mon
+// 30 Nov 2026, 14:05"); without them it keeps the sender's words, and FM turns today, tomorrow and yesterday into real
+// dates itself (guardDays), counted from the parts' times in code. Never today's date: a cached line would be right
+// only on the day it was made.
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
-/**
- * "Mon 30 Nov 2026, 14:05" in the Mac's own time zone, the weekday included: the model reads the sender's
- * "tomorrow" and "Friday" against it. A UTC stamp put a mail sent at 23:30 local on the next day. Never today's date:
- * a cached line would be right only on the day it was made.
- */
-function stamp(ms) {
-  const d = new Date(ms)
-  return `${WEEKDAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}, ${pad(d.getHours())}:${pad(d.getMinutes())}`
+
+// Relative days the model left in its line, with the day they stand for counted from the newest message. The model
+// is told to keep the sender's words but never write them, and measured, it still kept "tomorrow" 3 times in 12; a
+// cached line keeps it for days. The model's own day arithmetic is worse (wrong in more than 1 of 10), so FM counts.
+const RELATIVE_DAYS = Object.freeze({ today: [0, ''], tonight: [0, ' evening'], tomorrow: [1, ''], yesterday: [-1, ''], сегодня: [0, ''], завтра: [1, ''], послезавтра: [2, ''], вчера: [-1, ''] })
+const RELATIVE_RE = new RegExp('(?<![\\p{L}\\p{N}_])(?:' + Object.keys(RELATIVE_DAYS).sort((a, b) => b.length - a.length).join('|') + ')(?![\\p{L}\\p{N}_])', 'giu')
+
+/** The newest message's time: the last part with one, or a no-content item's own time; null when none is known. */
+function newestTime(input) {
+  const ok = (t) => Number.isFinite(t) && t > 0
+  if (Array.isArray(input.parts) && input.parts.length > 0) {
+    for (let i = input.parts.length - 1; i >= 0; i--) if (input.parts[i] && ok(input.parts[i].time)) return input.parts[i].time
+    return null
+  }
+  return ok(input.time) ? input.time : null
+}
+
+/** "by tomorrow" -> "by Tue 1 Dec", counted in the Mac's zone from `ms`; left as it is without a time. */
+function guardDays(line, ms) {
+  if (typeof line !== 'string' || !(Number.isFinite(ms) && ms > 0)) return line
+  const base = new Date(ms)
+  return line.replace(RELATIVE_RE, (m) => {
+    const [k, tail] = RELATIVE_DAYS[m.toLowerCase()]
+    const d = new Date(base.getFullYear(), base.getMonth(), base.getDate() + k)
+    return WEEKDAYS[d.getDay()] + ' ' + d.getDate() + ' ' + MONTHS[d.getMonth()] + tail
+  })
+}
+
+/** The model's line, cleaned, as FM shows it: the sender names put back, then the relative days made real dates. */
+function finishLine(raw, input) {
+  return guardDays(restoreNames(raw, input), newestTime(input))
 }
 
 /** One message as the model reads it: a header line (who, (you), when), then its text. `names`: see senderNames. */
 function renderPart(p, names) {
   const who = (p.from && names && names.get(p.from)) || p.from || (p.self ? 'the reader' : 'someone')
-  const head = [who + (p.self ? ' (you)' : ''), p.time ? stamp(p.time) : null].filter(Boolean).join(', ')
-  return `[${head}]\n${p.text}`
+  return `[${who}${p.self ? ' (you)' : ''}]\n${p.text}`
 }
 
 const cutEnd = (s, max) => (s.length > max ? `${s.slice(0, Math.max(0, max - 1))}…` : s)
@@ -264,9 +294,7 @@ function requestBody(input, factor = 1) {
   const names = senderNames(input)
   const sender = typeof input.from === 'string' && input.from ? names.get(input.from) || input.from : ''
   const from = sender ? `From: ${cutEnd(sender, 120)}\n` : ''
-  // Title + preview: the item's own time stands for the message's (FeedItem.time), stamped the same way.
-  const sent = Number.isFinite(input.time) && input.time > 0 ? `Sent: ${stamp(input.time)}\n` : ''
-  const body = Array.isArray(input.parts) && input.parts.length > 0 ? cutParts(input.parts, budget, names) : `${from}${sent}Preview: ${cutEnd(String(input.preview || ''), budget)}`
+  const body = Array.isArray(input.parts) && input.parts.length > 0 ? cutParts(input.parts, budget, names) : `${from}Preview: ${cutEnd(String(input.preview || ''), budget)}`
   const text = `Title: ${title}\n\n${body}`
   const content = images.length === 0 ? text : [{ type: 'text', text }, ...images.map((i) => ({ type: 'image_url', image_url: { url: `data:${i.mime};base64,${i.base64}` } }))]
   return {
@@ -348,4 +376,4 @@ function answerOf(status, body, restore) {
   return { kind: 'retry', code: status }
 }
 
-module.exports = { BUDGET_CHARS, IMAGE_CHARS, INSTRUCTIONS, SCHEMA, ERROR_TEXTS, LINE_MAX, textBudget, cutParts, renderPart, requestBody, lineOf, answerOf, senderNames, restoreNames, transliterate, stamp, PROMPT_VERSION }
+module.exports = { BUDGET_CHARS, IMAGE_CHARS, INSTRUCTIONS, SCHEMA, ERROR_TEXTS, LINE_MAX, textBudget, cutParts, renderPart, requestBody, lineOf, answerOf, senderNames, restoreNames, transliterate, PROMPT_VERSION, guardDays, newestTime, finishLine }

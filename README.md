@@ -52,9 +52,14 @@ Plain JavaScript, no build step. `npm test` runs the unit tests (node:test, no d
   second moves a content item to title + preview at once, and a preview request that times out twice is "no line"
   (`timeout`) for that rev, so one item never holds the queue; other items are worked while it waits. Paused is
   checked right before every request.
-- **Dates**: each message is stamped in the Mac's own time zone, with its weekday (`[Dana, Mon 30 Nov 2026,
-  14:05]`); an item without content gets `Sent:` with its own time the same way. The model is never given
-  today's date: a cached line would be right only on the day it was made.
+- **Dates**: the model sees no date or time at all (headers are the sender and `(you)` only), and never today's
+  date: a cached line would be right only on the day it was made. Measured on macOS 27.2.1, the model cannot count
+  days, and with stamps in the headers it copied one as a deadline. It is told to keep the sender's own words for
+  days and dates ("this Friday", "the 3rd") but never write today, tomorrow or yesterday. Whatever today, tonight,
+  tomorrow or yesterday (or the Russian сегодня, завтра, послезавтра, вчера) it still writes, FM replaces with the
+  real date, counted in the Mac's time zone from the newest message's time (a no-content item's own time):
+  "by Tue 1 Dec", "Mon 30 Nov evening". With no time to count from, the word is left as written. The word may have
+  come from an earlier message in a thread; it is still counted from the newest one.
 - **Sender names** in Cyrillic or Greek go to the model in Latin letters by a fixed table (Олег as Oleg, Дмитрий
   Орлов as Dmitrii Orlov, Νίκος as Nikos), and each such word in the line is put back as written, so a shortened
   name ("Dmitrii") comes back too. A word the item already holds in Latin (another sender called Oleg) is not put

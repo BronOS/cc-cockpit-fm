@@ -120,6 +120,8 @@ function fakeFm() {
   }
   let pid = 40000
   fm.start = (socket) => {
+    // Which child this server is (0 = the first spawn): `fm.health(index)` may answer per child.
+    const index = fm.children.length
     const sockets = new Set()
     const exitListeners = []
     let exited = false
@@ -134,7 +136,7 @@ function fakeFm() {
           res.writeHead(a.status, { 'content-type': 'application/json' })
           res.end(JSON.stringify(a.json))
         }
-        if (req.method === 'GET' && req.url === '/health') return send(fm.health())
+        if (req.method === 'GET' && req.url === '/health') return send(fm.health(index))
         if (req.method === 'POST' && req.url === '/v1/chat/completions') {
           const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
           fm.requests.push(body)
@@ -156,7 +158,8 @@ function fakeFm() {
       if (exited) return
       exited = true
       server.close()
-      for (const s of sockets) s.destroy()
+      // `lingerOnExit`: the dying child's open connections stay open (a request on one waits for its deadline).
+      if (!fm.lingerOnExit) for (const s of sockets) s.destroy()
       setImmediate(() => exitListeners.forEach((l) => l(e)))
     }
     const child = {
@@ -193,7 +196,8 @@ function fakeProcesses(fm) {
     spawned,
     spawn(argv, opts) {
       spawned.push({ argv: [...argv], opts })
-      if (fm.noFm) throw new Error('spawn fm ENOENT')
+      // The host's own text for a program it cannot start (src/host/ctx/processes.ts).
+      if (fm.noFm) throw new Error('processes: cannot run fm')
       return fm.start(argv[3])
     },
   }

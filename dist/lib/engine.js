@@ -396,6 +396,8 @@ function createEngine(deps) {
       } catch (e) {
         if (e && e.timeout) {
           noteError('timeout')
+          // A request that never answers may be a wedged server: look at it now, not at the next 5-minute check.
+          deps.serve.trouble()
           return { kind: 'retry' }
         }
         noteError('socket')

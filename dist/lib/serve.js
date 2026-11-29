@@ -9,10 +9,19 @@
 //   never makes the socket (measured). So the length is checked here (`$TMPDIR` first, `/tmp` second), and a
 //   socket that is not there 10 s after the spawn gets the child killed and restarted with the backoff.
 // - Ready = a connect and `GET /health` with the `system` model `available`: every 2 s for 30 s after a spawn,
-//   then every 5 minutes. Until then FM asks nothing; the reason stays for `ccc fm status`.
+//   then every 5 minutes. Until then FM asks nothing; the reason stays for `ccc fm status` (never the log: it
+//   is the API's text). A failed check is followed by the next one 2 s later; three in a row on a child that
+//   answered before (wedged: connected, answering nothing) kill it, and the exit restarts it with the backoff.
+//   A chat request that times out asks for a check at once (`trouble()`).
+// - Health checks belong to one child: a restart while an old child's check still waits for its deadline gets
+//   its own checks at once (one shared "checking" flag left the new child unchecked and stuck at starting).
 // - Exit 69 is fm's "license not agreed" (man fm: it asks on stdin, which is closed at once, so it exits): no restart loop, the same 5-minute check as "no fm". Any other
 //   exit restarts it after 2 s, doubling to 5 minutes; a child that was up 10 minutes starts the backoff again.
-// - Folders of hosts that are gone (a SIGKILLed window leaves its socket behind) are swept at start.
+// - Folders of hosts that are gone (a SIGKILLed window leaves its socket behind) are swept at start: only a real
+//   folder (lstat, never a link) owned by this user; anything else with the name is left alone, since another
+//   local user can make names in /tmp.
+// - A spawn the host refuses is "no fm" only when the program cannot run; the 16-process cap or a bad argument is
+//   an error. Either is tried again after 5 minutes.
 
 const fs = require('node:fs')
 const os = require('node:os')
@@ -32,6 +41,7 @@ const T = Object.freeze({
   noSocketAfter: 10000,
   healthMs: 3000,
   recheck: 5 * 60000, // no fm, license
+  failedChecks: 3, // in a row, on a child that answered before: killed
 })
 const LICENSE_EXIT = 69
 
@@ -48,8 +58,11 @@ function alive(pid) {
   }
 }
 
-/** Delete `bronos-fm-<pid>-*` folders in `base` whose pid is gone. Returns how many. Never throws. */
-function sweep(base, ownPid) {
+/**
+ * Delete `bronos-fm-<pid>-*` folders in `base` whose pid is gone: real folders owned by `uid` only (default this
+ * process's user). Returns how many. Never throws.
+ */
+function sweep(base, ownPid, uid = process.getuid()) {
   let n = 0
   let names = []
   try {
@@ -61,8 +74,11 @@ function sweep(base, ownPid) {
     if (!name.startsWith(PREFIX)) continue
     const pid = Number(name.slice(PREFIX.length).split('-')[0])
     if (!Number.isInteger(pid) || pid <= 0 || pid === ownPid || alive(pid)) continue
+    const p = path.join(base, name)
     try {
-      fs.rmSync(path.join(base, name), { recursive: true, force: true })
+      const st = fs.lstatSync(p)
+      if (!st.isDirectory() || st.uid !== uid) continue
+      fs.rmSync(p, { recursive: true, force: true })
       n++
     } catch {}
   }
@@ -91,14 +107,15 @@ function createServe(opts) {
   const pid = opts.pid || process.pid
   const bases = opts.bases || [os.tmpdir(), '/tmp']
   const argv0 = opts.argv0 || 'fm'
-  const s = { state: 'idle', reason: '', child: null, dir: null, socket: null, spawnedAt: 0, connected: false, restarts: 0, backoff: 0, timer: null, checking: false, stopped: false, started: false, lastExit: null }
+  const s = { state: 'idle', reason: '', child: null, dir: null, socket: null, spawnedAt: 0, connected: false, restarts: 0, backoff: 0, timer: null, checkingChild: null, fails: 0, stopped: false, started: false, lastExit: null }
 
   const set = (state, reason = '') => {
     if (s.state === state && s.reason === reason) return
     const was = s.state
     s.state = state
     s.reason = reason
-    if (was !== state) log.info(`fm: ${state}${reason ? ` (${reason})` : ''}`)
+    // The state only: a reason can be the API's own text from /health.
+    if (was !== state) log.info(`fm: ${state}`)
     try {
       onState()
     } catch (e) {
@@ -137,10 +154,17 @@ function createServe(opts) {
       child = opts.processes.spawn([argv0, 'serve', '--socket', socket], { cwd: dir })
     } catch (e) {
       removeDir(dir)
-      set('noFm', 'fm is not on the PATH or cannot run')
+      // The host says "cannot run <program>" when the program is missing or not executable (its own text,
+      // src/host/ctx/processes.ts); the cap (a RangeError) and a refused argument are not a missing fm.
+      const missing = !(e instanceof RangeError) && e instanceof Error && /cannot run|ENOENT/.test(e.message)
+      if (missing) set('noFm', 'fm is not on the PATH or cannot run')
+      else {
+        set('error', e instanceof RangeError ? 'this plugin runs too many processes' : 'the host refused to start fm serve')
+        log.warn(`fm: spawn refused (${e && e.name ? e.name : 'Error'})`)
+      }
       return later(T.recheck, spawn)
     }
-    Object.assign(s, { child, dir, socket, spawnedAt: clock.now(), connected: false })
+    Object.assign(s, { child, dir, socket, spawnedAt: clock.now(), connected: false, fails: 0 })
     set('starting')
     child.onExit((exit) => onExit(child, dir, exit))
     // stdin closed at once: fm serve does not read it (it served with stdin at /dev/null), but an fm whose
@@ -170,14 +194,16 @@ function createServe(opts) {
 
   /** One health check, then the next one scheduled by the cadence. */
   async function check() {
-    if (s.stopped || !s.child || s.checking) return
-    s.checking = true
+    if (s.stopped || !s.child || s.checkingChild === s.child) return
     const child = s.child
+    s.checkingChild = child
     let next = null
+    let killed = false
     try {
       const r = await request(s.socket, { method: 'GET', path: '/health', timeoutMs: T.healthMs, clock })
       if (s.child !== child || s.stopped) return
       s.connected = true
+      s.fails = 0
       const models = isObj(r.json) ? own(r.json, 'models') : null
       const sys = Array.isArray(models) ? models.find((m) => isObj(m) && own(m, 'name') === 'system') : null
       if (r.status === 200 && sys && own(sys, 'available') === true) set('ready')
@@ -187,14 +213,23 @@ function createServe(opts) {
       if (!s.connected && clock.now() - s.spawnedAt >= T.noSocketAfter) {
         // fm serve runs on without a socket when it cannot make one (a too-long path): kill it, the exit restarts it.
         set('starting', 'no socket')
+        killed = true
         child.kill()
         return
       }
       if (s.state === 'ready') set('starting', 'not answering')
+      if (s.connected && ++s.fails >= T.failedChecks) {
+        // Wedged: it answered before and now answers nothing. The exit restarts it with the backoff.
+        set('starting', 'not answering')
+        log.warn(`fm: no answer to ${s.fails} health checks in a row: restarting it`)
+        killed = true
+        child.kill()
+        return
+      }
     } finally {
-      s.checking = false
-      if (s.child === child && !s.stopped) {
-        const early = clock.now() - s.spawnedAt < T.earlyFor || !s.connected
+      if (s.checkingChild === child) s.checkingChild = null
+      if (s.child === child && !s.stopped && !killed) {
+        const early = clock.now() - s.spawnedAt < T.earlyFor || !s.connected || s.fails > 0
         next = early ? T.earlyEvery : T.lateEvery
         later(next, check)
       }

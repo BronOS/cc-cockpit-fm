@@ -170,6 +170,24 @@ test('names: the line is restored before it is cut, so a name near the end is ne
   assert.ok(a.line.includes(oleg))
 })
 
+test('names: the line is cleaned before names are restored (a placeholder split by odd spacing still comes back)', () => {
+  const oleg = String.fromCharCode(0x41e, 0x43b, 0x435, 0x433)
+  const input = { title: 'T', parts: [{ from: oleg, text: 'x' }] }
+  const ph = p.senderNames(input).get(oleg)
+  const [w1, w2] = ph.split(' ')
+  const restore = (raw) => p.restoreNames(raw, input)
+  for (const odd of [`${w1}  ${w2} asks.`, `${w1}\n${w2} asks.`, `${w1}${String.fromCharCode(0x200b)} ${w2} asks.`]) {
+    assert.equal(p.answerOf(200, lineAnswer(odd).json, restore).line, `${oleg} asks.`, JSON.stringify(odd))
+  }
+})
+
+test('names: an underscore or a combining mark next to a placeholder makes it part of a longer word, left alone', () => {
+  const oleg = String.fromCharCode(0x41e, 0x43b, 0x435, 0x433)
+  const input = { title: 'T', parts: [{ from: oleg, text: 'x' }] }
+  const ph = p.senderNames(input).get(oleg)
+  for (const word of [`${ph}_2`, `_${ph}`, `${ph}${String.fromCharCode(0x301)}`]) assert.equal(p.restoreNames(`${word} asks.`, input), `${word} asks.`)
+})
+
 test('answer: the line is cut at 199 without splitting a surrogate pair; invisible and direction characters go', () => {
   const emoji = String.fromCodePoint(0x1f600)
   assert.equal(p.lineOf('a'.repeat(198) + emoji + 'tail'), 'a'.repeat(198) + '…')

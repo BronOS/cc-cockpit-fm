@@ -65,7 +65,8 @@ function restoreNames(line, input) {
   if (names.size === 0) return line
   const back = new Map([...names].map(([real, ph]) => [ph, real]))
   const alts = [...back.keys()].sort((a, b) => b.length - a.length).map(escapeRe).join('|')
-  const re = new RegExp('(?<![\\p{L}\\p{N}])(?:' + alts + ')(?![\\p{L}\\p{N}])', 'gu')
+  // A word character next to it (a letter, digit, combining mark or underscore) makes it part of a longer word.
+  const re = new RegExp('(?<![\\p{L}\\p{N}\\p{M}_])(?:' + alts + ')(?![\\p{L}\\p{N}\\p{M}_])', 'gu')
   return line.replace(re, (m) => back.get(m))
 }
 
@@ -179,9 +180,14 @@ function requestBody(input, factor = 1) {
  * The model's line: one line, whitespace folded, invisible and direction characters taken out, at most 200
  * characters (cut never inside a surrogate pair), or null when nothing is left. Cached lines are read through it too.
  */
+/** One line: invisible and direction characters out, whitespace and controls folded to one space, trimmed. */
+function cleanLine(v) {
+  return v.slice(0, LINE_MAX * 8).replace(INVISIBLE, '').replace(/[\s\x00-\x1f\x7f-\x9f]+/g, ' ').trim()
+}
+
 function lineOf(v) {
   if (typeof v !== 'string') return null
-  const one = v.slice(0, LINE_MAX * 8).replace(INVISIBLE, '').replace(/[\s\x00-\x1f\x7f-\x9f]+/g, ' ').trim()
+  const one = cleanLine(v)
   if (!one) return null
   if (one.length <= LINE_MAX) return one
   let cut = one.slice(0, LINE_MAX - 1)
@@ -224,7 +230,8 @@ function answerOf(status, body, restore) {
     }
     if (!isObj(parsed)) return { kind: 'noLine', why: 'bad' }
     const raw = own(parsed, 'line')
-    const line = lineOf(restore && typeof raw === 'string' ? restore(raw) : raw)
+    // Cleaned first (a placeholder split by odd spacing is whole again), then the names restored, then cut.
+    const line = lineOf(restore && typeof raw === 'string' ? restore(cleanLine(raw)) : raw)
     if (!line) return { kind: 'noLine', why: 'empty' }
     return { kind: 'line', line, labels: own(parsed, 'needsReply') === true ? ['needs-reply'] : [] }
   }

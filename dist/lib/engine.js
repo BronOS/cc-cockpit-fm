@@ -336,11 +336,12 @@ function createEngine(deps) {
           // Nothing to read (an empty mail, only deleted messages): title + preview now, never retried. With
           // pictures it is still a content line (the model saw them); without, it is done for this rev like a
           // fallback (never redone while the source shares content).
-          input = { title: it.title, preview: it.preview, from: it.from, images: got.images }
+          // The item's time too: the guard counts "tomorrow" in the line from it.
+          input = { title: it.title, preview: it.preview, from: it.from, time: it.time, images: got.images }
           if (got.images.length > 0) basis = 'content'
           else fallback = true
         } else {
-          input = { title: it.title, parts: got.parts, images: got.images }
+          input = { title: it.title, parts: got.parts, images: got.images, time: it.time }
           basis = 'content'
         }
       }

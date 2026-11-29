@@ -282,7 +282,25 @@ test('dates: today, tonight, tomorrow and yesterday left in a line become the re
   assert.equal(p.newestTime({ parts: [{ time: mon - 3 * 86400000 }, { time: mon }, { self: true }] }), mon)
   assert.equal(p.newestTime({ preview: 'x', time: mon }), mon)
   assert.equal(p.newestTime({ parts: [{ text: 'x' }] }), null)
+  assert.equal(p.newestTime({ parts: [{ text: 'x' }], time: undefined }), null)
   assert.equal(p.answerOf(200, lineAnswer('Dana needs it by tomorrow.').json, (raw) => p.finishLine(raw, { parts: [{ from: 'Dana', time: mon, text: 'x' }] })).line, 'Dana needs it by Tue 1 Dec.')
+})
+
+test('dates: a time that is no real date (1e20) is skipped when picking the newest, and never counted from', () => {
+  const mon = Date.UTC(2026, 10, 30, 11, 5)
+  assert.equal(p.newestTime({ parts: [{ time: mon }, { time: 1e20 }] }), mon)
+  assert.equal(p.newestTime({ parts: [{ time: 1e20 }] }), null)
+  assert.equal(p.newestTime({ preview: 'x', time: 1e20 }), null)
+  assert.equal(p.guardDays('Dana needs it by tomorrow.', 1e20), 'Dana needs it by tomorrow.')
+  // A part with no time of its own: the item's time stands for it.
+  assert.equal(p.newestTime({ parts: [{ text: 'x' }], time: mon }), mon)
+})
+
+test('dates: the guard runs before the names go back, so a sender called Сегодня stays a name', () => {
+  const mon = Date.UTC(2026, 10, 30, 11, 5)
+  const input = { title: 'T', parts: [{ from: 'Сегодня', time: mon, text: 'x' }] }
+  assert.match(userText(p.requestBody(input)), /\[Segodnia\]/)
+  assert.equal(p.finishLine('Segodnia asks for the report by tomorrow.', input), 'Сегодня asks for the report by Tue 1 Dec.')
 })
 
 test('answer: the line is cut at 199 without splitting a surrogate pair; invisible and direction characters go', () => {

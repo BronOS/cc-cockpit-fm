@@ -405,6 +405,20 @@ test('dates: a "tomorrow" in the model\'s line is shown and cached as the real d
   w.dispose()
 })
 
+test('dates: an item whose content is empty is asked from title + preview and still gets the real date', async () => {
+  const fm = fakeFm()
+  fm.chat = () => lineAnswer('Dana needs the report by tomorrow.')
+  const time = Date.UTC(2026, 10, 30, 11, 5)
+  const mail = fakeSource('acme.mail', [item('a', 'r1', time)], { content: () => ({ rev: 'r1', parts: [] }) })
+  const w = makeWindow({ fm, sources: [mail] })
+  await w.collect()
+  await until(() => w.annotations().length === 1)
+  assert.match(userText(fm.requests[0]), /\nPreview: /)
+  assert.doesNotMatch(w.annotations()[0].line, /tomorrow/)
+  assert.doesNotMatch(w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a')).line, /tomorrow/)
+  w.dispose()
+})
+
 test('cache: a line an older prompt made is asked again once, then served from the cache', async () => {
   const fm = fakeFm()
   const w = makeWindow({ fm, sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })

@@ -219,17 +219,19 @@ const RELATIVE_RE = new RegExp('(?<![\\p{L}\\p{N}_])(?:' + Object.keys(RELATIVE_
 
 /** The newest message's time: the last part with one, or a no-content item's own time; null when none is known. */
 function newestTime(input) {
-  const ok = (t) => Number.isFinite(t) && t > 0
-  if (Array.isArray(input.parts) && input.parts.length > 0) {
-    for (let i = input.parts.length - 1; i >= 0; i--) if (input.parts[i] && ok(input.parts[i].time)) return input.parts[i].time
-    return null
-  }
-  return ok(input.time) ? input.time : null
+  if (Array.isArray(input.parts)) for (let i = input.parts.length - 1; i >= 0; i--) if (input.parts[i] && realTime(input.parts[i].time)) return input.parts[i].time
+  // No part with a time (or no parts): the item's own time stands for its newest message.
+  return realTime(input.time) ? input.time : null
+}
+
+/** A time a Date can show: finite and > 0 is not enough (1e20 makes an Invalid Date, "undefined NaN undefined"). */
+function realTime(t) {
+  return typeof t === 'number' && t > 0 && Number.isFinite(new Date(t).getTime())
 }
 
 /** "by tomorrow" -> "by Tue 1 Dec", counted in the Mac's zone from `ms`; left as it is without a time. */
 function guardDays(line, ms) {
-  if (typeof line !== 'string' || !(Number.isFinite(ms) && ms > 0)) return line
+  if (typeof line !== 'string' || !realTime(ms)) return line
   const base = new Date(ms)
   return line.replace(RELATIVE_RE, (m) => {
     const [k, tail] = RELATIVE_DAYS[m.toLowerCase()]
@@ -238,9 +240,12 @@ function guardDays(line, ms) {
   })
 }
 
-/** The model's line, cleaned, as FM shows it: the sender names put back, then the relative days made real dates. */
+/**
+ * The model's line, cleaned, as FM shows it: the relative days made real dates, then the sender names put back.
+ * In that order, so a real name that is such a word (a sender called Сегодня, sent as Segodnia) stays a name.
+ */
 function finishLine(raw, input) {
-  return guardDays(restoreNames(raw, input), newestTime(input))
+  return restoreNames(guardDays(raw, newestTime(input)), input)
 }
 
 /** One message as the model reads it: a header line (who, (you), when), then its text. `names`: see senderNames. */

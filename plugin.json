@@ -1,0 +1,41 @@
+{
+  "id": "bronos.fm",
+  "name": "FM",
+  "version": "0.1.0",
+  "api": 1,
+  "main": "dist/host.js",
+  "description": "Apple's on-device model (macOS 27 Foundation Models) writes the one line Inbox shows for each item, from its full content when the source shares it. Local and free; nothing leaves the Mac.",
+  "contributes": {
+    "settings": {
+      "app": {
+        "type": "object",
+        "properties": {
+          "paused": {
+            "type": "boolean",
+            "title": "Paused",
+            "description": "Ask the model nothing and show no lines: Inbox rows go back to their previews. Lines already made stay cached.",
+            "default": false
+          }
+        }
+      }
+    },
+    "cli": [
+      {
+        "name": "fm",
+        "summary": "The on-device model's state, queue and cache for Inbox lines",
+        "usage": "fm [status] [--json] | help"
+      }
+    ]
+  },
+  "services": {
+    "uses": {
+      "inbox-feed": 2
+    },
+    "collects": [
+      "inbox-feed"
+    ],
+    "provides": {
+      "inbox-annotate": 1
+    }
+  }
+}

@@ -1,0 +1,418 @@
+'use strict'
+// The work of one window (design §5 "The work"; spec review A1-A10, A30-A38): what this window's feeds hold,
+// what needs a line, one model request at a time, and the `inbox-annotate` v1 events.
+//
+// Items come from the feed store (lib/sources.js, Inbox's own, over `useAll('inbox-feed')`): after any change of
+// a source, `reconcile(pluginId)` compares the source's items with what this window holds. An item needs work
+// when this window has no result for its current rev whose basis fits the source's features now (A6): a
+// preview-based line is redone once the source shares content, a content-based one is cleared when it stops.
+//
+// The queue is worked newest `time` first, one entry at a time:
+//   1. the cache (another window may have answered): a hit is used without a request, model ready or not;
+//   2. with the model ready, a claim (A31), the cache once more, then content (when the source has the feature,
+//      raced at 25 s, A13) or title + preview, then one request (60 s);
+//   3. the answer: a line, "no line" (final for that rev), an overflow (once more at half), or a retry.
+// Retries of an item are at 1, 5 and 30 minutes; after them a content-based item goes the title + preview way
+// (cached as `basis: 'preview', fallback: true`), a preview-based one waits for its next rev (A2). Three
+// content nulls in a row from one source back that source off 5 minutes.
+//
+// Nothing is fetched or asked until a collector has called `snapshot()` (no Inbox, no work), and nothing is
+// emitted while Paused (A35). Results for a rev that is no longer the item's are cached, never emitted (A36).
+// Logs carry counts and states only: never item text, a line or a picture.
+
+const { contentOf } = require('./content')
+const { requestBody, answerOf } = require('./prompt')
+const { keyOf, realClock, withTimeout, why } = require('./util')
+
+const RETRY_MS = Object.freeze([60000, 5 * 60000, 30 * 60000])
+const CONTENT_MS = 25000
+const REQUEST_MS = 60000
+const SOURCE_NULLS = 3
+const SOURCE_BACKOFF_MS = 5 * 60000
+const LOSER_WAIT_MS = 15000
+const MAX_ANNOTATIONS = 5000
+const CLEARED_MAX = 500
+
+/**
+ * Whether a result `r` is done for an item whose source has (or not) the `content` feature (A6): a content
+ * line needs the feature; a preview line is redone once the source shares content, unless it is the fallback.
+ */
+function fits(r, hasContent) {
+  if (r.basis === 'content') return hasContent
+  return !hasContent || r.fallback === true
+}
+
+/** Whether a result may be shown now: a preview line stays until a content one replaces it; a content line needs the feature. */
+const shows = (r, hasContent) => r.basis === 'preview' || hasContent
+
+/**
+ * `deps`: `emit(event, data)` (inbox-annotate), `sources` (getter: the feed store), `cache`, `serve`
+ * (`ready()`, `socket`, `trouble()`), `post(socket, body, timeoutMs)` → `{ status, json }`, `clock`, `log`,
+ * `paused()`, `onCollect()` (the first `snapshot()` call: start the child).
+ */
+function createEngine(deps) {
+  const clock = deps.clock || realClock
+  const log = deps.log || { info() {}, warn() {} }
+  const paused = deps.paused || (() => false)
+  /** key -> { source, id, rev, time, title, preview, hasContent } for this window's feed items */
+  const items = new Map()
+  /** key -> result { source, id, rev, line, labels, basis, fallback } this window knows (cache or model) */
+  const results = new Map()
+  /** key -> { source, id, rev, time, attempts, notBefore, fallback, looked, back } */
+  const queue = new Map()
+  /** source -> { nulls, notBefore } */
+  const sourceState = new Map()
+  /** key -> rev given up on (retries spent on the preview basis): waits for the next rev, in memory only */
+  const gaveUp = new Map()
+  const counters = { requests: 0, cacheHits: 0, lines: { content: 0, preview: 0 }, noLine: {}, contentNulls: 0, overflowRetries: 0, claimsLost: 0 }
+  let lastError = null
+  let collected = false
+  let busy = false
+  let wakeTimer = null
+  let immediate = false
+  let disposed = false
+  let batch = { requests: 0, hits: 0 }
+
+  const sources = () => (typeof deps.sources === 'function' ? deps.sources() : deps.sources)
+  const noteError = (category, code) => {
+    lastError = { category, code: code ?? null, at: clock.now() }
+  }
+
+  function emit(event, data) {
+    try {
+      deps.emit(event, data)
+    } catch (e) {
+      log.warn(`emit ${event}: ${why(e)}`)
+    }
+  }
+
+  const annotationOf = (r) => ({ source: r.source, id: r.id, rev: r.rev, line: r.line, labels: [...r.labels] })
+
+  /** The annotations this window shows: a line for an item it holds, at the item's current rev (A35). */
+  function current() {
+    const out = []
+    for (const [key, r] of results) {
+      if (out.length >= MAX_ANNOTATIONS) break
+      const it = items.get(key)
+      if (r.line && it && it.rev === r.rev && shows(r, it.hasContent)) out.push(annotationOf(r))
+    }
+    return out
+  }
+
+  function sendCleared(keys) {
+    if (keys.length === 0 || paused()) return
+    for (let i = 0; i < keys.length; i += CLEARED_MAX) emit('cleared', { keys: keys.slice(i, i + CLEARED_MAX) })
+  }
+
+  function enqueue(it) {
+    const key = keyOf(it.source, it.id)
+    const q = queue.get(key)
+    if (q && q.rev === it.rev) {
+      q.time = it.time
+      return
+    }
+    // A newer rev replaces the queued one whole (its retries were about the old rev).
+    queue.set(key, { source: it.source, id: it.id, rev: it.rev, time: it.time, attempts: 0, notBefore: 0, fallback: false, looked: false, back: false })
+  }
+
+  /** Bring this window in line with one source's items now (any change of the source, A36). */
+  function reconcile(pluginId) {
+    if (disposed) return
+    const view = sources() ? sources().get(pluginId) : null
+    const cleared = []
+    const fresh = new Map()
+    if (view) {
+      const hasContent = view.features.has('content')
+      for (const it of view.items) fresh.set(keyOf(pluginId, it.id), { source: pluginId, id: it.id, rev: it.rev, time: it.time, title: it.title, preview: it.preview || '', hasContent })
+    }
+    for (const [key, it] of items) {
+      if (it.source !== pluginId || fresh.has(key)) continue
+      // Gone, missing from an ok sync, or the source left: no longer this window's business.
+      items.delete(key)
+      queue.delete(key)
+      gaveUp.delete(key)
+      const r = results.get(key)
+      results.delete(key)
+      if (r && r.line && r.rev === it.rev) cleared.push({ source: r.source, id: r.id })
+    }
+    for (const [key, it] of fresh) {
+      const before = items.get(key)
+      items.set(key, it)
+      const r = results.get(key)
+      if (r && r.rev === it.rev) {
+        if (fits(r, it.hasContent)) {
+          queue.delete(key)
+          continue
+        }
+        // The basis no longer fits: a content line with sharing off is cleared now (A6, D5); a preview line
+        // stays shown until the content one replaces it.
+        if (r.basis === 'content') {
+          if (r.line && before && before.hasContent) cleared.push({ source: r.source, id: r.id })
+          results.delete(key)
+        }
+      }
+      if (gaveUp.get(key) === it.rev) continue
+      gaveUp.delete(key)
+      enqueue(it)
+    }
+    sendCleared(cleared)
+    wake()
+  }
+
+  /** A result for (source, id, rev): kept, cached by the caller, emitted when it is the item's rev now. */
+  function apply(r) {
+    const key = keyOf(r.source, r.id)
+    const it = items.get(key)
+    const before = results.get(key)
+    if (!it) return
+    if (it.rev !== r.rev) return // an answer for an older rev: cached only (A36)
+    if (!fits(r, it.hasContent)) return
+    results.set(key, r)
+    const q = queue.get(key)
+    if (q && q.rev === r.rev) queue.delete(key)
+    if (paused()) return
+    if (r.line) emit('annotation', annotationOf(r))
+    else if (before && before.line && before.rev === r.rev) sendCleared([{ source: r.source, id: r.id }])
+  }
+
+  // ---- the worker -------------------------------------------------------------------------------
+
+  function wake() {
+    if (disposed || immediate) return
+    immediate = true
+    setImmediate(() => {
+      immediate = false
+      void pump()
+    })
+  }
+
+  function wakeAt(at) {
+    if (wakeTimer !== null) clock.clearTimeout(wakeTimer)
+    wakeTimer = clock.setTimeout(() => {
+      wakeTimer = null
+      wake()
+    }, Math.max(0, at - clock.now()))
+  }
+
+  /** The next entry to work: a cache look first (no model needed), else a due one when the model is ready. */
+  function pick() {
+    const now = clock.now()
+    let best = null
+    let soonest = Infinity
+    const ready = deps.serve.ready()
+    for (const q of queue.values()) {
+      if (!q.looked) {
+        if (!best || best.looked || q.time > best.time) best = q
+        continue
+      }
+      if (best && !best.looked) continue
+      const src = sourceState.get(q.source)
+      const due = Math.max(q.notBefore, src && !q.fallback ? src.notBefore : 0)
+      if (due > now) {
+        soonest = Math.min(soonest, due)
+        continue
+      }
+      if (!ready) continue
+      if (!best || (best.back && !q.back) || (best.back === q.back && q.time > best.time)) best = q
+    }
+    return { entry: best, soonest }
+  }
+
+  async function pump() {
+    if (busy || disposed || !collected || paused()) return
+    const { entry, soonest } = pick()
+    if (!entry) {
+      if (soonest !== Infinity) wakeAt(soonest)
+      if (batch.requests || batch.hits) {
+        log.info(`batch: ${batch.requests} requests, ${batch.hits} cache hits, queue ${queue.size}`)
+        batch = { requests: 0, hits: 0 }
+      }
+      return
+    }
+    busy = true
+    try {
+      if (!entry.looked) await look(entry)
+      else await work(entry)
+    } catch (e) {
+      noteError('internal')
+      log.warn(`work: ${why(e)}`)
+      entry.notBefore = clock.now() + RETRY_MS[0]
+    } finally {
+      busy = false
+      wake()
+    }
+  }
+
+  const live = (q) => queue.get(keyOf(q.source, q.id)) === q && items.get(keyOf(q.source, q.id))?.rev === q.rev
+
+  /** A cache hit that fits, applied; true when the entry is done. */
+  async function fromCache(q) {
+    const hit = await deps.cache.get(q.source, q.id)
+    if (!live(q)) return true
+    const it = items.get(keyOf(q.source, q.id))
+    if (hit && hit.rev === q.rev && fits(hit, it.hasContent)) {
+      counters.cacheHits++
+      batch.hits++
+      apply(hit)
+      queue.delete(keyOf(q.source, q.id))
+      return true
+    }
+    return false
+  }
+
+  async function look(q) {
+    q.looked = true
+    await fromCache(q)
+  }
+
+  function retry(q, it) {
+    q.attempts++
+    if (q.attempts <= RETRY_MS.length) {
+      q.notBefore = clock.now() + RETRY_MS[q.attempts - 1]
+      return
+    }
+    if (!q.fallback && it.hasContent) {
+      // Content kept failing: the line is made from title + preview for this rev (A2).
+      q.fallback = true
+      q.attempts = 0
+      q.notBefore = 0
+      return
+    }
+    queue.delete(keyOf(q.source, q.id))
+    gaveUp.set(keyOf(q.source, q.id), q.rev)
+  }
+
+  async function work(q) {
+    if (!live(q)) return void queue.delete(keyOf(q.source, q.id))
+    if (await fromCache(q)) return
+    if (!(await deps.cache.claim(q.source, q.id, q.rev))) {
+      // Another window is on it: to the back, and look in the cache again later (A31).
+      counters.claimsLost++
+      q.back = true
+      q.looked = false
+      q.notBefore = clock.now() + LOSER_WAIT_MS
+      return
+    }
+    try {
+      if (await fromCache(q)) return
+      const it = items.get(keyOf(q.source, q.id))
+      const useContent = it.hasContent && !q.fallback
+      let input = { title: it.title, preview: it.preview }
+      if (useContent) {
+        const got = await fetchContent(q, it)
+        if (!live(q)) return
+        if (!got) return retry(q, it)
+        input = { title: it.title, parts: got.parts, images: got.images }
+      }
+      const outcome = await ask(q, input)
+      if (outcome.kind === 'later') return // the server's trouble, not the item's: waits for ready
+      if (outcome.kind === 'retry') {
+        if (live(q)) retry(q, it)
+        return
+      }
+      const r = { source: q.source, id: q.id, rev: q.rev, line: outcome.kind === 'line' ? outcome.line : null, labels: outcome.kind === 'line' ? outcome.labels : [], basis: useContent ? 'content' : 'preview', fallback: q.fallback && it.hasContent }
+      if (r.line) counters.lines[r.basis]++
+      else counters.noLine[outcome.why] = (counters.noLine[outcome.why] || 0) + 1
+      try {
+        await deps.cache.put(r)
+      } catch (e) {
+        noteError('cache')
+        log.warn(`cache: put: ${why(e)}`)
+      }
+      // A line for a rev that moved on is cached only; one whose basis no longer fits leaves the entry queued
+      // (the source started sharing content mid-request: it is redone from content).
+      apply(r)
+    } finally {
+      await deps.cache.release(q.source, q.id, q.rev).catch(() => {})
+    }
+  }
+
+  /** The item's content, checked; null on a null, a failure or a bad answer (counted toward the source's backoff). */
+  async function fetchContent(q) {
+    const handle = sources() ? sources().handle(q.source) : null
+    let answer = null
+    if (handle) {
+      try {
+        answer = await withTimeout(handle.content(q.id), CONTENT_MS, `${q.source} content`, clock)
+      } catch (e) {
+        answer = undefined
+        noteError(e && e.timeout ? 'contentTimeout' : 'content')
+      }
+    }
+    const c = contentOf(answer, q.rev)
+    const st = sourceState.get(q.source) || { nulls: 0, notBefore: 0 }
+    sourceState.set(q.source, st)
+    if (c.ok) {
+      st.nulls = 0
+      return c
+    }
+    counters.contentNulls++
+    if (++st.nulls >= SOURCE_NULLS) {
+      st.nulls = 0
+      st.notBefore = clock.now() + SOURCE_BACKOFF_MS
+    }
+    return null
+  }
+
+  /** One model request, with the overflow retry at half the text (A5). */
+  async function ask(q, input) {
+    for (const factor of [1, 0.5]) {
+      if (!deps.serve.ready() || !deps.serve.socket) return { kind: 'later' }
+      let res
+      try {
+        counters.requests++
+        batch.requests++
+        res = await deps.post(deps.serve.socket, requestBody(input, factor), REQUEST_MS)
+      } catch (e) {
+        if (e && e.timeout) {
+          noteError('timeout')
+          return { kind: 'retry' }
+        }
+        noteError('socket')
+        deps.serve.trouble()
+        return { kind: 'later' }
+      }
+      const a = answerOf(res.status, res.json)
+      if (a.kind === 'overflow') {
+        if (factor === 1) {
+          counters.overflowRetries++
+          continue
+        }
+        return { kind: 'noLine', why: 'overflow' }
+      }
+      if (a.kind === 'retry') noteError('http', a.code)
+      return a
+    }
+    return { kind: 'noLine', why: 'overflow' }
+  }
+
+  return {
+    reconcile,
+    wake,
+    /** inbox-annotate's `snapshot()`: the first call starts the work (no collector, no work). */
+    snapshot() {
+      if (!collected && !disposed) {
+        collected = true
+        try {
+          if (deps.onCollect) deps.onCollect()
+        } catch (e) {
+          log.warn(`start: ${why(e)}`)
+        }
+        wake()
+      }
+      return { annotations: paused() ? [] : current() }
+    },
+    /** Paused changed: a `sync` with nothing (the rows go back to previews) or with the cached lines again. */
+    pausedChanged() {
+      emit('sync', { annotations: paused() ? [] : current() })
+      wake()
+    },
+    status: () => ({ collected, queue: queue.size, items: items.size, annotations: current().length, counters: JSON.parse(JSON.stringify(counters)), lastError }),
+    dispose() {
+      disposed = true
+      if (wakeTimer !== null) clock.clearTimeout(wakeTimer)
+    },
+  }
+}
+
+module.exports = { createEngine, fits, RETRY_MS, CONTENT_MS, REQUEST_MS, SOURCE_NULLS, SOURCE_BACKOFF_MS, LOSER_WAIT_MS }

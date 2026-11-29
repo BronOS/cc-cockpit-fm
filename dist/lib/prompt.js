@@ -21,12 +21,14 @@ const TITLE_MAX = 300 // FeedItem.title's cap
 // and the server stays wedged for every later request until it is restarted; a Latin name answers in about 1 s.
 // Per word, because the model shortens names: a placeholder "Sender A" came back as "A", and "Dmitrii Orlov" may come
 // back as "Dmitrii". A word that is not put back stays readable Latin.
-// Chinese, Japanese and Thai names go as written: measured raw, the model answered with the name as written. Names
-// in any other script go as "Sender A", "Sender B"...: measured raw, Georgian and Devanagari hang the same way, and
-// Arabic, Hebrew, Korean, Armenian answer with the model's own Latin form (the Armenian one a different name).
+// Kana (Japanese) and Thai names go as written: measured raw, with English and with Russian texts, the model
+// answered with the name as written. Names in any other script go as "Sender A", "Sender B"...: measured raw,
+// Georgian and Devanagari hang the same way, Han (王伟, 田中) answers with an English text but hangs with a Russian
+// one (the placeholder answers there), and Arabic, Hebrew, Korean, Armenian answer with the model's own Latin form
+// (the Armenian one a different name).
 const NON_LATIN_LETTER = /[^\P{L}\p{Script=Latin}]/u
 // Only letters of these scripts (Script_Extensions: the Japanese long-vowel mark ー is Common by Script) besides Latin.
-const NOT_AS_WRITTEN = /[^\P{L}\p{Script=Latin}\p{scx=Han}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Thai}]/u
+const NOT_AS_WRITTEN = /[^\P{L}\p{Script=Latin}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Thai}]/u
 // A letter outside Latin, Cyrillic and Greek: the name gets a placeholder.
 const UNTABLED_LETTER = /[^\P{L}\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}]/u
 const CYRILLIC_OR_GREEK = /[\p{Script=Cyrillic}\p{Script=Greek}]/u

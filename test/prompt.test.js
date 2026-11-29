@@ -237,14 +237,15 @@ test('names: a transliterated word that the item already holds in Latin (another
   assert.equal(p.restoreNames('Erin asks; Ivan waits; Erin Petr too.', two), 'Erin asks; Иван waits; Эрин Пётр too.')
 })
 
-test('names: Chinese, Japanese and Thai names go to the model as written; Georgian still gets a placeholder', () => {
-  for (const name of ['王伟', '田中', 'ターニャ', 'すずき はなこ', 'สมชาย', 'Li 王']) {
+test('names: kana and Thai names go to the model as written; Han (Chinese, kanji) and Georgian still get a placeholder', () => {
+  for (const name of ['ターニャ', 'すずき はなこ', 'สมชาย', 'Ann ターニャ']) {
     const input = { title: 'T', parts: [{ from: name, text: 'x' }] }
     assert.match(userText(p.requestBody(input)), new RegExp(`\\[${name}\\]`), name)
     assert.equal(p.senderNames(input).size, 0, name)
     assert.equal(p.restoreNames(`${name} asks.`, input), `${name} asks.`)
   }
-  assert.match(userText(p.requestBody({ title: 'T', parts: [{ from: 'გიორგი', text: 'x' }] })), /\[Sender A\]/)
+  // Measured raw with a Russian text: a Han name hangs the model (王伟, 田中), the placeholder answers.
+  for (const name of ['გიორგი', '王伟', '田中', '鈴木 はなこ']) assert.match(userText(p.requestBody({ title: 'T', parts: [{ from: name, text: 'x' }] })), /\[Sender A\]/, name)
   // A name mixing such a script with another non-Latin one gets a placeholder.
   assert.match(userText(p.requestBody({ title: 'T', parts: [{ from: '王 გიორგი', text: 'x' }] })), /\[Sender A\]/)
 })

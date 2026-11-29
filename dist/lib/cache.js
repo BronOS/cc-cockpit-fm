@@ -84,11 +84,11 @@ function createCache(storage, opts = {}) {
     const held = mine.get(base)
     if (held !== undefined && minute - held <= 1) return true
     try {
+      // Someone took it last minute and it is not ours: still theirs (a claim lives up to 2 minutes). Read
+      // before the increment, so a lost attempt leaves no key that would block the next minute's attempt.
+      if ((await storage.get(`${base}${minute - 1}`)) !== undefined) return false
       const n = await storage.increment(`${base}${minute}`)
       if (n !== 1) return false
-      const prev = await storage.get(`${base}${minute - 1}`)
-      // Someone took it last minute and it is not ours: still theirs (a claim lives up to 2 minutes).
-      if (prev !== undefined) return false
       mine.set(base, minute)
       return true
     } catch (e) {

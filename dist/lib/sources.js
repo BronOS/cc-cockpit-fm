@@ -1,7 +1,8 @@
 'use strict'
 // Copied from bronos.inbox dist/lib/sources.js (cc-cockpit-inbox master 0d76c40, MIT, same author): FM hears the same
 // feeds Inbox does and must check them the same way. Keep the two in step when the feed contract changes.
-// FM's one change: `features()` is asked again after every `sync` (design L2: a source emits `sync` when its
+// FM's changes: a non-ok `sync` adds and updates but drops nothing (spec review A36: a signed-out or failing
+// source's list is not news that items went), and `features()` is asked again after every `sync` (design L2: a source emits `sync` when its
 // "Let other plugins read full items" setting changes, and nothing else announces a change of `features()`).
 // The source store (design-v2 "How it rides on the services mechanism"): one record per `inbox-feed`
 // provider, kept in line with the provider set and the `item` / `gone` / `sync` events they emit.
@@ -142,10 +143,14 @@ function createSources(set, opts = {}) {
     r.message = s.state === 'ok' ? null : s.message || null
     r.refused = s.refused
     r.overCap = s.overCap
-    // A non-ok sync carries the last known list; an empty one keeps the list Inbox already has.
-    if (s.state === 'ok' || s.items.length > 0) {
+    // An ok sync is the whole list. A non-ok one carries the last known list: FM adds and updates from it and
+    // drops nothing (A36; Inbox's copy replaces the list instead).
+    if (s.state === 'ok') {
       r.items = new Map(s.items.map((it) => [it.id, { ...it, source: r.pluginId }]))
       if (s.asOf !== null) r.asOf = s.asOf
+    } else {
+      for (const it of s.items) r.items.set(it.id, { ...it, source: r.pluginId })
+      capItems(r)
     }
     // An answer came: the error line was about a call that failed, this one did not.
     r.error = null

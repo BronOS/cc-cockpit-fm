@@ -137,7 +137,8 @@ function fakeFm() {
           fm.inflight++
           fm.maxInflight = Math.max(fm.maxInflight, fm.inflight)
           res.on('close', () => fm.inflight--)
-          return send(fm.chat(body, fm.requests.length - 1))
+          // An answer may be a promise: the test then decides when it comes (one request at a time, slowness).
+          return Promise.resolve(fm.chat(body, fm.requests.length - 1)).then(send)
         }
         send({ status: 404, json: { error: { message: 'no' } } })
       })
@@ -292,13 +293,20 @@ function fakeCtx({ appStorage, set, processes, paused = false }) {
 }
 
 const roots = []
+const windows = []
 /** A short temp folder for sockets (macOS caps a socket path at 104 bytes). */
 function socketRoot() {
   const r = fs.mkdtempSync(path.join(os.tmpdir(), 'fmt-'))
   roots.push(r)
   return r
 }
+/** After each test: every window disposed (a failed assertion skips the test's own dispose), temp folders removed. */
 function cleanup() {
+  for (const w of windows.splice(0)) {
+    try {
+      w.fmw.dispose()
+    } catch {}
+  }
   for (const r of roots.splice(0)) fs.rmSync(r, { recursive: true, force: true })
 }
 
@@ -329,8 +337,9 @@ function makeWindow(opts = {}) {
     /** Call snapshot() (as Inbox does) and wait for the fake model to be ready. */
     async collect() {
       const snap = await w.annotate.snapshot()
+      // The first health check may race the fake server's listen; then the next one is 2 s later on the clock.
       for (let i = 0; i < 20 && !fmw.serve.ready(); i++) {
-        await until(() => fmw.serve.ready() || clock.pending() > 0, 'a health check')
+        await until(() => fmw.serve.ready(), 'a health check', 500).catch(() => {})
         if (!fmw.serve.ready()) await clock.advance(2000)
       }
       if (!fmw.serve.ready()) throw new Error(`model not ready: ${JSON.stringify(fmw.serve.status())}`)
@@ -338,6 +347,7 @@ function makeWindow(opts = {}) {
     },
     dispose: () => fmw.dispose(),
   }
+  windows.push(w)
   return w
 }
 

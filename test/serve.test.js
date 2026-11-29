@@ -8,6 +8,7 @@ const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const { makeWindow, fakeFm, fakeSource, item, until, turns, cleanup, socketRoot, REAL } = require('./helpers')
 const { sweep, socketBase, SOCKET_MAX, T } = require('../dist/lib/serve')
+const { REQUEST_MS } = require('../dist/lib/engine')
 
 test.afterEach(cleanup)
 
@@ -143,6 +144,117 @@ test('sweep: folders of dead host pids are removed at start, live ones and other
   for (const name of [`bronos-fm-${dead}-aaaaaa`, `bronos-fm-${process.pid}-bbbbbb`, 'other-folder']) fs.mkdirSync(path.join(base, name))
   assert.equal(sweep(base, 1), 1)
   assert.deepEqual(fs.readdirSync(base).sort(), [`bronos-fm-${process.pid}-bbbbbb`, 'other-folder'])
+})
+
+test('health: a restart while a health check is still waiting gets checks of its own (never stuck at starting)', async () => {
+  const fm = fakeFm()
+  // The dying child's connection stays open, so the first child's check waits for its 3 s deadline.
+  fm.lingerOnExit = true
+  fm.health = (i) => (i === 0 ? { hang: true } : REAL.health)
+  const w = makeWindow({ fm })
+  await w.annotate.snapshot()
+  await turns(50)
+  fm.children[0].exit(1)
+  await until(() => w.fmw.serve.status().reason === 'restarting', 'restarting')
+  await w.clock.advance(T.restartMin)
+  assert.equal(w.processes.spawned.length, 2)
+  await w.clock.advance(T.healthMs)
+  await until(() => w.fmw.serve.ready(), 'the new child ready', 2000)
+  w.dispose()
+})
+
+test('health: a wedged fm serve (it answered, then answers nothing) is killed after 3 failed checks in a row, then restarted', async () => {
+  const fm = fakeFm()
+  let wedged = false
+  fm.health = (i) => (i === 0 && wedged ? { hang: true } : REAL.health)
+  const w = makeWindow({ fm })
+  await w.collect()
+  await w.clock.advance(T.earlyFor + T.earlyEvery)
+  wedged = true
+  // One late check, then failed ones every 2 s (each waits its 3 s deadline): three in well under a minute.
+  await w.clock.advance(T.lateEvery + 3 * (T.healthMs + T.earlyEvery))
+  assert.equal(fm.children[0].exited, true, 'the wedged child is killed')
+  await w.clock.advance(T.restartMax)
+  assert.equal(w.processes.spawned.length, 2)
+  await until(() => w.fmw.serve.ready(), 'the new child ready')
+  w.dispose()
+})
+
+test('health: a chat request that times out makes FM check the server at once (a wedged one is then killed)', async () => {
+  const fm = fakeFm()
+  let wedged = false
+  fm.health = (i) => (i === 0 && wedged ? { hang: true } : REAL.health)
+  fm.chat = () => ({ hang: true })
+  const mail = fakeSource('acme.mail', [], { features: [] })
+  const w = makeWindow({ fm, sources: [mail] })
+  await w.collect()
+  // Past the early checks: the next scheduled one is 5 minutes away, so only the timeout can bring one sooner.
+  await w.clock.advance(T.earlyFor + T.earlyEvery)
+  wedged = true
+  w.set.emit('acme.mail', 'item', item('a', 'r1', 10))
+  await until(() => fm.requests.length === 1, 'the request')
+  await w.clock.advance(REQUEST_MS + 3 * (T.healthMs + T.earlyEvery))
+  assert.equal(fm.children[0].exited, true)
+  w.dispose()
+})
+
+test('child: a refused spawn that is not a missing fm (the 16-process cap) is an error, not "no fm", and is tried again', async () => {
+  let calls = 0
+  const processes = { spawned: [], spawn() { calls++; throw new RangeError('processes: this plugin already runs 16 processes') } }
+  const w = makeWindow({ processes })
+  await w.annotate.snapshot()
+  assert.equal(w.fmw.serve.status().state, 'error')
+  await w.clock.advance(T.recheck)
+  assert.equal(calls, 2)
+  w.dispose()
+})
+
+test('sweep: only a real folder owned by this user is removed; a link or a file with the name is left alone', () => {
+  const base = socketRoot()
+  const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))']).stdout.toString()
+  const target = fs.mkdtempSync(path.join(base, 'target-'))
+  fs.writeFileSync(path.join(target, 'keep'), 'x')
+  fs.symlinkSync(target, path.join(base, `bronos-fm-${dead}-link00`))
+  fs.writeFileSync(path.join(base, `bronos-fm-${dead}-file00`), 'x')
+  fs.mkdirSync(path.join(base, `bronos-fm-${dead}-dir000`))
+  assert.equal(sweep(base, 1, process.getuid() + 1), 0, "a folder of another user's is not ours to remove")
+  assert.equal(sweep(base, 1), 1)
+  assert.deepEqual(fs.readdirSync(base).sort(), [`bronos-fm-${dead}-file00`, `bronos-fm-${dead}-link00`, path.basename(target)].sort())
+  assert.ok(fs.existsSync(path.join(target, 'keep')))
+})
+
+test('logs: the reason /health gives is kept for the status, never written to the log', async () => {
+  const fm = fakeFm()
+  let available = false
+  fm.health = () => ({ status: 200, json: { models: [{ name: 'system', available, reason: 'MARKER-7 from the API body' }] } })
+  const w = makeWindow({ fm })
+  await w.annotate.snapshot()
+  await until(() => w.fmw.serve.status().state === 'notReady', 'not ready')
+  assert.equal(w.fmw.serve.status().reason, 'MARKER-7 from the API body')
+  assert.doesNotMatch(w.ctx.lines.join('\n'), /MARKER-7/)
+  w.dispose()
+})
+
+test('restart: a retiring child is never ready again (its late health answer is ignored), and a second restart() is a no-op', async () => {
+  const fm = fakeFm()
+  fm.slowKill = true
+  const w = makeWindow({ fm })
+  await w.collect()
+  let release
+  fm.health = (i) => (i === 0 ? new Promise((r) => (release = () => r(REAL.health))) : REAL.health)
+  w.fmw.serve.trouble()
+  await until(() => release, 'a check out')
+  w.fmw.serve.restart()
+  w.fmw.serve.restart()
+  assert.equal(fm.children[0].kills, 1)
+  release()
+  await turns(50)
+  assert.notEqual(w.fmw.serve.status().state, 'ready', 'the retiring child answered, but must not be used')
+  fm.children[0].exit(null)
+  await w.clock.advance(T.restartMin)
+  await until(() => w.fmw.serve.ready(), 'the new child ready')
+  assert.equal(w.processes.spawned.length, 2)
+  w.dispose()
 })
 
 test('health: the real body shape reads as ready', async () => {

@@ -17,11 +17,11 @@
 // content nulls in a row from one source back that source off 5 minutes.
 //
 // Nothing is fetched or asked until a collector has called `snapshot()` (no Inbox, no work), and nothing is
-// emitted while Paused. Results for a rev that is no longer the item's are cached, never emitted.
+// emitted while Paused. Results for a rev that is no longer the item's are neither cached nor emitted.
 // Logs carry counts and states only: never item text, a line or a picture.
 
 const { contentOf } = require('./content')
-const { requestBody, answerOf } = require('./prompt')
+const { requestBody, answerOf, restoreNames } = require('./prompt')
 const { keyOf, realClock, withTimeout, why } = require('./util')
 
 const RETRY_MS = Object.freeze([60000, 5 * 60000, 30 * 60000])
@@ -85,11 +85,15 @@ function createEngine(deps) {
     lastError = { category, code: code ?? null, at: clock.now() }
   }
 
+  let emitFailed = false
   function emit(event, data) {
     try {
       deps.emit(event, data)
     } catch (e) {
-      log.warn(`emit ${event}: ${why(e)}`)
+      // A fixed word: a collector's listener can throw its own text (message or name) through the emit. Logged
+      // once: while the host unloads FM (its declarations go before its deactivate) every emit is refused.
+      if (!emitFailed) log.warn(`emit ${event}: failed (later failures are not logged)`)
+      emitFailed = true
     }
   }
 
@@ -257,7 +261,8 @@ function createEngine(deps) {
       else await work(entry)
     } catch (e) {
       noteError('internal')
-      log.warn(`work: ${why(e)}`)
+      // The name only: an error met while working an item could carry a piece of it.
+      log.warn(`work: internal error (${(e && e.name) || 'Error'})`)
       entry.notBefore = clock.now() + RETRY_MS[0]
     } finally {
       busy = false
@@ -318,32 +323,63 @@ function createEngine(deps) {
     try {
       if (await fromCache(q)) return
       const it = items.get(keyOf(q.source, q.id))
-      let useContent = it.hasContent && !q.fallback
-      let nothingToRead = false
+      // The basis says what the model saw: anything read through `content` (text or a picture) is 'content', so
+      // turning sharing off clears it; title + preview alone is 'preview'.
+      let basis = 'preview'
+      let fallback = q.fallback && it.hasContent
       let input = { title: it.title, preview: it.preview, from: it.from }
-      if (useContent) {
+      if (it.hasContent && !q.fallback) {
         const got = await fetchContent(q, it)
         if (!live(q)) return
         if (!got) return retry(q, it)
         if (got.parts.length === 0) {
-          // Nothing to read (an empty mail, only deleted messages): title + preview now, with any pictures, and
-          // done for this rev like a fallback (never redone while the source shares content).
-          useContent = false
-          nothingToRead = true
+          // Nothing to read (an empty mail, only deleted messages): title + preview now, never retried. With
+          // pictures it is still a content line (the model saw them); without, it is done for this rev like a
+          // fallback (never redone while the source shares content).
           input = { title: it.title, preview: it.preview, from: it.from, images: got.images }
-        } else input = { title: it.title, parts: got.parts, images: got.images }
+          if (got.images.length > 0) basis = 'content'
+          else fallback = true
+        } else {
+          input = { title: it.title, parts: got.parts, images: got.images }
+          basis = 'content'
+        }
       }
-      const outcome = await ask(q, input)
+      let outcome = await ask(q, input)
       if (outcome.kind === 'later') return // the server's trouble, not the item's: waits for ready
+      if (outcome.kind === 'timeout') {
+        // A request that never answers counts against the item, so one item can never hold the queue: the first
+        // is retried at 1 minute (other items go on meanwhile), the second moves a content item to title +
+        // preview at once, and a preview request that times out twice is "no line" for this rev.
+        if (!live(q)) return
+        q.timeouts = (q.timeouts || 0) + 1
+        // Its own schedule: 1 minute, whatever other retries came before.
+        if (q.timeouts < 2) return void (q.notBefore = clock.now() + RETRY_MS[0])
+        q.timeouts = 0
+        // By what this request really was: only a content request has title + preview left to try.
+        if (basis === 'content') {
+          q.fallback = true
+          q.attempts = 0
+          q.notBefore = 0
+          return
+        }
+        outcome = { kind: 'noLine', why: 'timeout' }
+      }
       if (outcome.kind === 'retry') {
         if (live(q)) retry(q, it)
         return
       }
-      const r = { source: q.source, id: q.id, rev: q.rev, line: outcome.kind === 'line' ? outcome.line : null, labels: outcome.kind === 'line' ? outcome.labels : [], basis: useContent ? 'content' : 'preview', fallback: (q.fallback || nothingToRead) && it.hasContent }
+      const r = { source: q.source, id: q.id, rev: q.rev, line: outcome.kind === 'line' ? outcome.line : null, labels: outcome.kind === 'line' ? outcome.labels : [], basis, fallback: basis === 'preview' && fallback }
       if (r.line) counters.lines[r.basis]++
       else counters.noLine[outcome.why] = (counters.noLine[outcome.why] || 0) + 1
       try {
-        await deps.cache.put(r)
+        // An answer for a rev this window has moved past (or an item that went) is not cached: another window may
+        // have cached the newer rev meanwhile, and a get-then-put to check that would race across windows.
+        // Asked again inside put(), right before the write: the item may move on while put() reads.
+        const current = () => {
+          const now = items.get(keyOf(q.source, q.id))
+          return !!now && now.rev === r.rev
+        }
+        if (current()) await deps.cache.put(r, current)
       } catch (e) {
         noteError('cache')
         log.warn(`cache: put: ${why(e)}`)
@@ -387,6 +423,9 @@ function createEngine(deps) {
   /** One model request, with the overflow retry at half the text. */
   async function ask(q, input) {
     for (const factor of [1, 0.5]) {
+      // Checked right before each request, the overflow retry included: Paused (or a dispose) may have come while
+      // the content call or the first request was out. The entry stays queued for later.
+      if (disposed || paused()) return { kind: 'later' }
       if (!deps.serve.ready() || !deps.serve.socket) return { kind: 'later' }
       let res
       try {
@@ -394,9 +433,19 @@ function createEngine(deps) {
         batch.requests++
         res = await deps.post(deps.serve.socket, requestBody(input, factor), REQUEST_MS)
       } catch (e) {
+        if (e && e.tooBig) {
+          // The model's answer for this item was too long: the item's trouble, retried later like an error.
+          noteError('tooBig')
+          q.socketFails = 0
+          return { kind: 'retry' }
+        }
         if (e && e.timeout) {
           noteError('timeout')
-          return { kind: 'retry' }
+          // A request that never answers leaves fm serve wedged for every later one while /health still answers
+          // (measured): restart it now. An owner without restart() gets a check at once.
+          if (typeof deps.serve.restart === 'function') deps.serve.restart()
+          else deps.serve.trouble()
+          return { kind: 'timeout' }
         }
         noteError('socket')
         deps.serve.trouble()
@@ -406,7 +455,9 @@ function createEngine(deps) {
         return q.socketFails >= 2 ? { kind: 'retry' } : { kind: 'later' }
       }
       q.socketFails = 0
-      const a = answerOf(res.status, res.json)
+      // The model wrote placeholders for non-Latin sender names (lib/prompt.js): the real names go back in before
+      // the line is cut.
+      const a = answerOf(res.status, res.json, (raw) => restoreNames(raw, input))
       if (a.kind === 'overflow') {
         if (factor === 1) {
           counters.overflowRetries++

@@ -3,8 +3,10 @@
 // is another plugin, so its answer is untrusted: the caps are checked again here, whatever the source promised.
 //
 // - The rev must be exactly the rev FM queued; anything else is "no content" and the item is tried later.
-// - Text: control characters dropped (newlines and tabs kept), at most 200 parts, at most 50,000 characters in
-//   all, cut the way the sources cut: the oldest parts dropped whole, never the first (the item's opening).
+// - Text: control characters dropped (newlines and tabs kept), each part at most 10,000 characters (the
+//   contract's cap; a source may cut lower), at most 200 parts, at most 50,000 characters in all: the oldest parts
+//   dropped whole, never the first (the item's opening) and never the newest. The per-part cap comes first, so one
+//   over-long part cannot push the newest message out. Raw strings are sliced before any regex runs on them.
 // - Pictures: at most 4, the four types only, each 1 byte to 700 KiB, and the magic bytes must match the
 //   mime (a truncated or mislabelled picture made the model invent "a black screen"). A bad picture is
 //   dropped alone; the text stays.
@@ -14,7 +16,7 @@
 
 const { isObj, own } = require('./util')
 
-const CONTENT_CAPS = Object.freeze({ text: 50000, from: 120, parts: 200, images: 4, imageBytes: 700 * 1024 })
+const CONTENT_CAPS = Object.freeze({ text: 50000, part: 10000, from: 120, parts: 200, images: 4, imageBytes: 700 * 1024 })
 const MIMES = Object.freeze(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
 
 /**
@@ -36,18 +38,26 @@ function magicOk(mime, b) {
   return false
 }
 
-/** Text with CRLF folded and control characters (but newline and tab) dropped. */
+/** Cut at `max` code units, never inside a surrogate pair. */
+function cutAt(s, max) {
+  if (s.length <= max) return s
+  const last = s.charCodeAt(max - 1)
+  return s.slice(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max)
+}
+
+/** Text with CRLF folded and control characters (but newline and tab) dropped, at most 10,000 characters. */
 function cleanText(v) {
   if (typeof v !== 'string') return null
-  return v.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]/g, '').trim()
+  // Twice the cap before the regexes: CRLF folding and dropped characters only shorten it.
+  return cutAt(v.slice(0, CONTENT_CAPS.part * 2).replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]/g, '').trim(), CONTENT_CAPS.part)
 }
 
 /** A one-line name cut to `max`, or null. */
 function nameOf(v, max) {
   if (typeof v !== 'string') return null
-  const one = v.replace(/[\s\x00-\x1f\x7f-\x9f]+/g, ' ').trim()
+  const one = v.slice(0, max * 4).replace(/[\s\x00-\x1f\x7f-\x9f]+/g, ' ').trim()
   if (!one) return null
-  return one.length > max ? one.slice(0, max) : one
+  return cutAt(one, max)
 }
 
 /** A rev the way Inbox's feed check reads it (`line(v, CAPS.rev)` in feed.js), so it compares with the queued one. */
@@ -73,17 +83,14 @@ function partOf(raw) {
   return out
 }
 
-/** Keep the total text at most `cap`: drop the oldest parts but the first, then cut what is still over. */
+/**
+ * Keep the total text at most `cap`: drop the oldest parts but the first. Each part is already at most
+ * 10,000, so the first and the newest (20,000 at most) always fit and neither is ever cut here.
+ */
 function capParts(parts, cap) {
-  const total = () => parts.reduce((n, p) => n + p.text.length, 0)
-  while (parts.length > 2 && total() > cap) parts.splice(1, 1)
-  // Two parts (or one) still over: the newest gets cut at its end first, then the first part.
-  for (let i = parts.length - 1; i >= 0 && total() > cap; i--) {
-    const over = total() - cap
-    const p = parts[i]
-    p.text = p.text.slice(0, Math.max(0, p.text.length - over))
-  }
-  return parts.filter((p) => p.text.length > 0)
+  let total = parts.reduce((n, p) => n + p.text.length, 0)
+  while (parts.length > 2 && total > cap) total -= parts.splice(1, 1)[0].text.length
+  return parts
 }
 
 /** One picture as a base64 data-URL piece, or null when it breaks a rule. */

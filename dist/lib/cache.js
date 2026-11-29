@@ -11,12 +11,15 @@
 //   keys are there (reading every value is the only way to see `at`, so not on every write). Both windows may
 //   prune at once; deleting the same old key twice is harmless.
 // - Claims: before a request a window takes `cl:<hash(source, id, rev)>:<minute>` with the atomic
-//   `increment`; 1 means it is this window's. A claim counts for this minute and the next one, so one older than
-//   2 minutes is ignored (a window that died mid-request blocks nobody for long). A get then set is not atomic
+//   `increment`; 1 means it is this window's. A claim counts for its minute and the two after it, so it holds at
+//   least 2 minutes (a request takes up to 60 s; one taken at a minute's end must still hold a full minute later)
+//   and at most 3 (a window that died mid-request blocks nobody for long). A claim race at a minute boundary
+//   costs one duplicate request to a free local model. A get then set is not atomic
 //   across windows, so the cost of a lost race is one duplicate request, never a wrong line: both write the same
 //   rev's answer.
 
 const { hash, isObj, own, realClock, why } = require('./util')
+const { lineOf } = require('./prompt')
 
 const KEEP = 5000
 const PRUNE_ABOVE = 5500
@@ -39,7 +42,8 @@ function entryOf(raw, source, id) {
     source,
     id,
     rev,
-    line: line === null || line.length === 0 ? null : line.slice(0, 200),
+    // Read through the same cleaning as a fresh answer: a value an older FM wrote may carry what it now takes out.
+    line: line === null ? null : lineOf(line),
     labels: Array.isArray(labels) ? labels.filter((l) => typeof l === 'string' && l.length >= 1 && l.length <= 40).slice(0, 5) : [],
     basis,
     fallback: own(raw, 'fallback') === true,
@@ -67,10 +71,15 @@ function createCache(storage, opts = {}) {
     }
   }
 
-  async function put(e) {
+  /**
+   * Write `e`. `still()`, when given, is asked right before the write (after any await here): false skips it, so an
+   * entry whose rev the caller moved past meanwhile never lands over a newer one. Returns the value, or null.
+   */
+  async function put(e, still) {
     const value = { source: e.source, id: e.id, rev: e.rev, line: e.line, labels: e.labels || [], basis: e.basis, at: clock.now() }
     if (e.fallback) value.fallback = true
     const had = count !== null ? await storage.get(cacheKey(e.source, e.id)).catch(() => undefined) : undefined
+    if (still && !still()) return null
     await storage.set(cacheKey(e.source, e.id), value)
     if (count !== null && had === undefined) count++
     if (++writes % PRUNE_EVERY === 0) void prune()
@@ -82,11 +91,11 @@ function createCache(storage, opts = {}) {
     const base = claimBase(source, id, rev)
     const minute = Math.floor(clock.now() / CLAIM_MS)
     const held = mine.get(base)
-    if (held !== undefined && minute - held <= 1) return true
+    if (held !== undefined && minute - held <= 2) return true
     try {
-      // Someone took it last minute and it is not ours: still theirs (a claim lives up to 2 minutes). Read
-      // before the increment, so a lost attempt leaves no key that would block the next minute's attempt.
-      if ((await storage.get(`${base}${minute - 1}`)) !== undefined) return false
+      // Someone took it in one of the last two minutes and it is not ours: still theirs. Read before the
+      // increment, so a lost attempt leaves no key that would block a later attempt.
+      for (const m of [minute - 1, minute - 2]) if ((await storage.get(`${base}${m}`)) !== undefined) return false
       const n = await storage.increment(`${base}${minute}`)
       if (n !== 1) return false
       mine.set(base, minute)

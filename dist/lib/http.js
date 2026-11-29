@@ -2,7 +2,8 @@
 // HTTP over fm serve's unix socket (node:http with socketPath; never a TCP port: fm serve has no sign-in).
 // One request, one deadline on the injected clock, a capped answer. A refusal to connect (no socket yet,
 // the child gone) is an error with `socket: true`, a deadline one with `timeout: true`, so the caller can tell
-// the server's trouble from the item's.
+// the server's trouble from the item's; an answer over 1 MiB is `tooBig` (the item's answer, not the server).
+// `agent: false`: a fresh connection per request, so no kept-alive socket outlives a child or a restart.
 
 const http = require('node:http')
 const { realClock } = require('./util')
@@ -25,6 +26,7 @@ function request(socketPath, { method = 'GET', path = '/', body, timeoutMs = 600
     }
     const req = http.request({
       socketPath,
+      agent: false,
       method,
       path,
       headers: { host: 'localhost', accept: 'application/json', ...(payload ? { 'content-type': 'application/json', 'content-length': payload.length } : {}) },
@@ -47,7 +49,9 @@ function request(socketPath, { method = 'GET', path = '/', body, timeoutMs = 600
       res.on('data', (c) => {
         size += c.length
         if (size > MAX_ANSWER) {
-          finish(reject, new Error(`${method} ${path}: answer over 1 MiB`))
+          const e = new Error(`${method} ${path}: answer over 1 MiB`)
+          e.tooBig = true
+          finish(reject, e)
           req.destroy()
           return
         }

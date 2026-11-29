@@ -114,15 +114,94 @@ test('answer: the real overflow and guardrail bodies, told apart by message only
   for (const [k, v] of Object.entries(p.ERROR_TEXTS)) assert.ok(REAL[k].json.error.message.includes(v), k)
 })
 
-test('answer: refusal, content filter, empty, unparseable and junk are "no line"', () => {
+test('answer: refusal, content filter, empty and unreadable message content are "no line"', () => {
   const choice = (message, finish = 'stop') => ({ choices: [{ finish_reason: finish, message }] })
   assert.equal(p.answerOf(200, choice({ refusal: 'I cannot help with that.', content: null })).why, 'refusal')
   assert.equal(p.answerOf(200, choice({ refusal: null, content: '{"line":"x","needsReply":false}' }, 'content_filter')).why, 'filter')
   assert.equal(p.answerOf(200, lineAnswer('   ').json).why, 'empty')
   assert.equal(p.answerOf(200, choice({ refusal: null, content: 'not json' })).why, 'bad')
   assert.equal(p.answerOf(200, choice({ refusal: null, content: '[1]' })).why, 'bad')
-  assert.equal(p.answerOf(200, null).why, 'bad')
-  assert.equal(p.answerOf(200, { choices: 'x' }).why, 'bad')
+})
+
+test('answer: a 200 that is not JSON or has no choice or message is a glitch of the server, retried', () => {
+  for (const body of [null, {}, { choices: 'x' }, { choices: [] }, { choices: [{ finish_reason: 'stop' }] }, { choices: [{ message: 'x' }] }]) {
+    assert.deepEqual(p.answerOf(200, body), { kind: 'retry', code: 200 }, JSON.stringify(body))
+  }
+})
+
+test('names: a sender name with letters outside the Latin script goes to the model as a placeholder, and comes back in the line', () => {
+  const oleg = String.fromCharCode(0x41e, 0x43b, 0x435, 0x433)
+  const nikos = String.fromCharCode(0x39d, 0x3af, 0x3ba, 0x3bf, 0x3c2)
+  const input = { title: 'Deploy', parts: [{ from: oleg, text: 'Can you confirm?' }, { from: 'José Müller', text: 'Yes' }, { from: nikos, self: true, text: 'And me?' }] }
+  const text = userText(p.requestBody(input))
+  assert.ok(!text.includes(oleg) && !text.includes(nikos), text)
+  assert.match(text, /\[Sender A\]/)
+  assert.match(text, /\[José Müller/)
+  assert.match(text, /\[Sender B \(you\)/)
+  assert.equal(p.restoreNames('Sender A asks if the deploy is confirmed; Sender B waits.', input), `${oleg} asks if the deploy is confirmed; ${nikos} waits.`)
+  const preview = { title: 'Deploy', preview: 'Can you confirm?', from: oleg }
+  assert.match(userText(p.requestBody(preview)), /^Title: Deploy\n\nFrom: Sender A\n/)
+  assert.equal(p.restoreNames('Sender A asks.', preview), `${oleg} asks.`)
+  // Latin names (accents too) and lines without a placeholder are left alone.
+  assert.equal(p.restoreNames('José asks.', input), 'José asks.')
+})
+
+test('names: placeholders never collide with text or names in the item, and come back whole and in one pass', () => {
+  const oleg = String.fromCharCode(0x41e, 0x43b, 0x435, 0x433)
+  const nikos = String.fromCharCode(0x39d, 0x3af, 0x3ba, 0x3bf, 0x3c2)
+  // A real sender called "Sender A", and mail text naming "Sender AB" and "Sender B".
+  const input = { title: 'Deploy', parts: [{ from: 'Sender A', text: 'ping Sender AB and Sender B' }, { from: oleg, text: 'Yes' }, { from: `Sender D ${nikos}`, text: 'Me too' }, { from: nikos, text: 'And me' }] }
+  const names = p.senderNames(input)
+  const all = JSON.stringify(input)
+  for (const ph of names.values()) assert.ok(!all.includes(ph), `${ph} is in the item`)
+  const ph = (real) => names.get(real)
+  const line = `Sender A thanks ${ph(oleg)}, ${ph(`Sender D ${nikos}`)} and ${ph(nikos)}; Sender AB is copied.`
+  assert.equal(p.restoreNames(line, input), `Sender A thanks ${oleg}, Sender D ${nikos} and ${nikos}; Sender AB is copied.`)
+  // Whole tokens only: a placeholder inside a longer word stays as it is.
+  assert.equal(p.restoreNames(`${ph(oleg)}X asks`, input), `${ph(oleg)}X asks`)
+})
+
+test('names: the line is restored before it is cut, so a name near the end is never left as a cut placeholder', () => {
+  const oleg = String.fromCharCode(0x41e, 0x43b, 0x435, 0x433)
+  const input = { title: 'T', parts: [{ from: oleg, text: 'x' }] }
+  const ph = p.senderNames(input).get(oleg)
+  const a = p.answerOf(200, lineAnswer(`${'w'.repeat(190)} ${ph} asks.`).json, (raw) => p.restoreNames(raw, input))
+  assert.equal(a.line, `${'w'.repeat(190)} ${oleg} asks.`.slice(0, 199) + '…')
+  assert.ok(a.line.includes(oleg))
+})
+
+test('names: the line is cleaned before names are restored (a placeholder split by odd spacing still comes back)', () => {
+  const oleg = String.fromCharCode(0x41e, 0x43b, 0x435, 0x433)
+  const input = { title: 'T', parts: [{ from: oleg, text: 'x' }] }
+  const ph = p.senderNames(input).get(oleg)
+  const [w1, w2] = ph.split(' ')
+  const restore = (raw) => p.restoreNames(raw, input)
+  for (const odd of [`${w1}  ${w2} asks.`, `${w1}\n${w2} asks.`, `${w1}${String.fromCharCode(0x200b)} ${w2} asks.`]) {
+    assert.equal(p.answerOf(200, lineAnswer(odd).json, restore).line, `${oleg} asks.`, JSON.stringify(odd))
+  }
+})
+
+test('names: an underscore or a combining mark next to a placeholder makes it part of a longer word, left alone', () => {
+  const oleg = String.fromCharCode(0x41e, 0x43b, 0x435, 0x433)
+  const input = { title: 'T', parts: [{ from: oleg, text: 'x' }] }
+  const ph = p.senderNames(input).get(oleg)
+  for (const word of [`${ph}_2`, `_${ph}`, `${ph}${String.fromCharCode(0x301)}`]) assert.equal(p.restoreNames(`${word} asks.`, input), `${word} asks.`)
+})
+
+test('answer: the line is cut at 199 without splitting a surrogate pair; invisible and direction characters go', () => {
+  const emoji = String.fromCodePoint(0x1f600)
+  assert.equal(p.lineOf('a'.repeat(198) + emoji + 'tail'), 'a'.repeat(198) + '…')
+  assert.equal(p.lineOf('a'.repeat(197) + emoji + 'tail'), 'a'.repeat(197) + emoji + '…')
+  const odd = String.fromCharCode(0x202a) + 'Ann' + String.fromCharCode(0x200f, 0x2069) + ' waits'
+  assert.equal(p.lineOf(odd), 'Ann waits')
+})
+
+test('content: each part is cut to 10,000 characters first, so an over-long earlier part never pushes the newest out', () => {
+  const c = contentOf({ rev: 'r1', parts: [{ from: 'Ann', text: 'O'.repeat(60000) }, { from: 'Bob', text: 'Please confirm the Friday deploy.' }] }, 'r1')
+  assert.deepEqual(c.parts.map((x) => x.text.length), [CONTENT_CAPS.part, 33])
+  assert.match(userText(p.requestBody({ title: 'Deploy', parts: c.parts })), /Please confirm the Friday deploy\./)
+  const d = contentOf({ rev: 'r1', parts: [{ text: 'start' }, { text: 'M'.repeat(70000) }, { text: 'newest ask' }] }, 'r1')
+  assert.deepEqual(d.parts.map((x) => x.text.length), [5, CONTENT_CAPS.part, 10])
 })
 
 test('content: a hostile answer is cut or refused (wrong rev, oversize text, 9 pictures, bad mime and magic)', () => {

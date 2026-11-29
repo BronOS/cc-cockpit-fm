@@ -7,13 +7,68 @@
 // the model's 8,192 tokens, which leaves room for the answer. A context overflow the estimate still missed is
 // retried once with half the text.
 
-const { isObj, own } = require('./util')
+const { INVISIBLE, isObj, own } = require('./util')
 
 const BUDGET_CHARS = 12000 // 6K tokens at 2 characters a token
 const IMAGE_CHARS = 400 // 200 tokens per picture at the same rate
 const FIRST_SHARE = 0.25 // the item's opening gets at most a quarter of the text budget
 const LINE_MAX = 200 // Annotation.line (Inbox's annotate contract)
 const TITLE_MAX = 300 // FeedItem.title's cap
+
+// Sender names with letters outside the Latin script go to the model as "Sender A", "Sender B"... and come back
+// in the line. Measured on fm serve (macOS 27.2.1): a request whose model must write a Cyrillic or Greek
+// sender's name at the start of its line under the JSON schema never answers (Latin, accented Latin and Chinese
+// names answer in about 1 s; without the schema or without "starting with the sender's name" it answers too),
+// and the server stays wedged for every later request until it is restarted. The model writes the placeholder
+// like any Latin name. Every non-Latin name is replaced, not only those two scripts: nobody measured the rest.
+const NON_LATIN_LETTER = /[^\P{L}\p{Script=Latin}]/u
+const placeholder = (i) => 'Sender ' + (i < 26 ? String.fromCharCode(65 + i) : 'Z' + i)
+
+/**
+ * real name -> placeholder for the senders of `input` that need one. A placeholder never occurs anywhere in the
+ * item's text or names (a real sender called "Sender A", or mail text naming one, would be rewritten on the way
+ * back). The same input always gives the same map, so the request and the restore agree.
+ */
+function senderNames(input) {
+  const names = new Map()
+  const parts = Array.isArray(input.parts) && input.parts.length > 0 ? input.parts : null
+  const reals = []
+  const add = (n) => {
+    if (typeof n === 'string' && n && !reals.includes(n) && NON_LATIN_LETTER.test(n)) reals.push(n)
+  }
+  if (parts) for (const p of parts) add(p.from)
+  else add(input.from)
+  if (reals.length === 0) return names
+  const texts = [input.title, input.preview, input.from]
+  if (parts) for (const p of parts) texts.push(p.text, p.from)
+  const hay = texts.filter((s) => typeof s === 'string').join('\n')
+  let i = 0
+  for (const real of reals) {
+    let ph
+    do ph = placeholder(i++)
+    while (hay.includes(ph))
+    names.set(real, ph)
+  }
+  return names
+}
+
+const escapeRe = (s) => s.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&')
+
+/**
+ * The model's line with each placeholder put back to the real name: whole tokens only (not inside a longer word),
+ * in one pass over the line (a real name that contains a placeholder is never rewritten again). Not cut: the
+ * caller cuts after, so a name near the end is never left as a cut placeholder.
+ */
+function restoreNames(line, input) {
+  if (typeof line !== 'string') return line
+  const names = senderNames(input)
+  if (names.size === 0) return line
+  const back = new Map([...names].map(([real, ph]) => [ph, real]))
+  const alts = [...back.keys()].sort((a, b) => b.length - a.length).map(escapeRe).join('|')
+  // A word character next to it (a letter, digit, combining mark or underscore) makes it part of a longer word.
+  const re = new RegExp('(?<![\\p{L}\\p{N}\\p{M}_])(?:' + alts + ')(?![\\p{L}\\p{N}\\p{M}_])', 'gu')
+  return line.replace(re, (m) => back.get(m))
+}
 
 // The one place the model's instructions live.
 const INSTRUCTIONS = [
@@ -54,9 +109,9 @@ function stamp(ms) {
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`
 }
 
-/** One message as the model reads it: a header line (who, (you), when), then its text. */
-function renderPart(p) {
-  const who = p.from || (p.self ? 'the reader' : 'someone')
+/** One message as the model reads it: a header line (who, (you), when), then its text. `names`: see senderNames. */
+function renderPart(p, names) {
+  const who = (p.from && names && names.get(p.from)) || p.from || (p.self ? 'the reader' : 'someone')
   const head = [who + (p.self ? ' (you)' : ''), p.time ? stamp(p.time) : null].filter(Boolean).join(', ')
   return `[${head}]\n${p.text}`
 }
@@ -68,20 +123,21 @@ const cutEnd = (s, max) => (s.length > max ? `${s.slice(0, Math.max(0, max - 1))
  * then the newest part whole (cut at its end only when it alone is over), then earlier parts going backwards
  * while they fit whole. Left-out parts are said, so the model knows the thread is longer.
  */
-function cutParts(parts, budget) {
+function cutParts(parts, budget, names) {
+  const render = (p) => renderPart(p, names)
   if (parts.length === 0) return ''
-  if (parts.length === 1) return cutEnd(renderPart(parts[0]), budget)
+  if (parts.length === 1) return cutEnd(render(parts[0]), budget)
   const SEP = '\n\n'
-  const first = cutEnd(renderPart(parts[0]), Math.floor(budget * FIRST_SHARE))
+  const first = cutEnd(render(parts[0]), Math.floor(budget * FIRST_SHARE))
   let left = budget - first.length - SEP.length
-  const newest = renderPart(parts[parts.length - 1])
+  const newest = render(parts[parts.length - 1])
   const kept = []
   if (newest.length > left) kept.push(cutEnd(newest, Math.max(0, left)))
   else {
     kept.push(newest)
     left -= newest.length
     for (let i = parts.length - 2; i >= 1; i--) {
-      const t = renderPart(parts[i])
+      const t = render(parts[i])
       if (t.length + SEP.length > left) break
       kept.unshift(t)
       left -= t.length + SEP.length
@@ -102,8 +158,10 @@ function requestBody(input, factor = 1) {
   const images = Array.isArray(input.images) ? input.images : []
   const budget = textBudget(images.length, title, factor)
   // Without content the item's own sender (FeedItem.from) is all the model has to name; with content each part says it.
-  const from = typeof input.from === 'string' && input.from ? `From: ${cutEnd(input.from, 120)}\n` : ''
-  const body = Array.isArray(input.parts) && input.parts.length > 0 ? cutParts(input.parts, budget) : `${from}Preview: ${cutEnd(String(input.preview || ''), budget)}`
+  const names = senderNames(input)
+  const sender = typeof input.from === 'string' && input.from ? names.get(input.from) || input.from : ''
+  const from = sender ? `From: ${cutEnd(sender, 120)}\n` : ''
+  const body = Array.isArray(input.parts) && input.parts.length > 0 ? cutParts(input.parts, budget, names) : `${from}Preview: ${cutEnd(String(input.preview || ''), budget)}`
   const text = `Title: ${title}\n\n${body}`
   const content = images.length === 0 ? text : [{ type: 'text', text }, ...images.map((i) => ({ type: 'image_url', image_url: { url: `data:${i.mime};base64,${i.base64}` } }))]
   return {
@@ -118,12 +176,24 @@ function requestBody(input, factor = 1) {
   }
 }
 
-/** The model's line: one line, whitespace folded, at most 200 characters, or null when nothing is left. */
+/**
+ * The model's line: one line, whitespace folded, invisible and direction characters taken out, at most 200
+ * characters (cut never inside a surrogate pair), or null when nothing is left. Cached lines are read through it too.
+ */
+/** One line: invisible and direction characters out, whitespace and controls folded to one space, trimmed. */
+function cleanLine(v) {
+  return v.slice(0, LINE_MAX * 8).replace(INVISIBLE, '').replace(/[\s\x00-\x1f\x7f-\x9f]+/g, ' ').trim()
+}
+
 function lineOf(v) {
   if (typeof v !== 'string') return null
-  const one = v.replace(/[\s\x00-\x1f\x7f-\x9f]+/g, ' ').trim()
+  const one = cleanLine(v)
   if (!one) return null
-  return one.length > LINE_MAX ? `${one.slice(0, LINE_MAX - 1)}…` : one
+  if (one.length <= LINE_MAX) return one
+  let cut = one.slice(0, LINE_MAX - 1)
+  const last = cut.charCodeAt(cut.length - 1)
+  if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1)
+  return `${cut}…`
 }
 
 const errorMessage = (body) => {
@@ -135,16 +205,19 @@ const errorMessage = (body) => {
 /**
  * What an answer means. `{ kind: 'line', line, labels }`; `{ kind: 'noLine', why }` (final for that
  * rev: guardrail, refusal, filter, empty, bad); `{ kind: 'overflow' }`; `{ kind: 'retry', code }` (anything
- * else: an unknown 500 is retried, never cached as no line). `body` is the parsed JSON or null. Never throws.
+ * else: an unknown 500 is retried, never cached as no line). Only the model's own message content being unreadable
+ * (`bad`) is final; a 200 that is not JSON or has no choice or message is a glitch of the server and is retried.
+ * `body` is the parsed JSON or null. `restore(raw)`, when given, maps the model's raw line before it is cleaned and
+ * cut (the sender names put back). Never throws.
  */
-function answerOf(status, body) {
+function answerOf(status, body, restore) {
   if (status === 200) {
     const choices = isObj(body) ? own(body, 'choices') : null
     const choice = Array.isArray(choices) ? choices[0] : null
-    if (!isObj(choice)) return { kind: 'noLine', why: 'bad' }
+    if (!isObj(choice)) return { kind: 'retry', code: status }
     if (own(choice, 'finish_reason') === 'content_filter') return { kind: 'noLine', why: 'filter' }
     const msg = own(choice, 'message')
-    if (!isObj(msg)) return { kind: 'noLine', why: 'bad' }
+    if (!isObj(msg)) return { kind: 'retry', code: status }
     const refusal = own(msg, 'refusal')
     if (refusal !== null && refusal !== undefined) return { kind: 'noLine', why: 'refusal' }
     const content = own(msg, 'content')
@@ -156,7 +229,9 @@ function answerOf(status, body) {
       return { kind: 'noLine', why: 'bad' }
     }
     if (!isObj(parsed)) return { kind: 'noLine', why: 'bad' }
-    const line = lineOf(own(parsed, 'line'))
+    const raw = own(parsed, 'line')
+    // Cleaned first (a placeholder split by odd spacing is whole again), then the names restored, then cut.
+    const line = lineOf(restore && typeof raw === 'string' ? restore(cleanLine(raw)) : raw)
     if (!line) return { kind: 'noLine', why: 'empty' }
     return { kind: 'line', line, labels: own(parsed, 'needsReply') === true ? ['needs-reply'] : [] }
   }
@@ -168,4 +243,4 @@ function answerOf(status, body) {
   return { kind: 'retry', code: status }
 }
 
-module.exports = { BUDGET_CHARS, IMAGE_CHARS, INSTRUCTIONS, SCHEMA, ERROR_TEXTS, LINE_MAX, textBudget, cutParts, renderPart, requestBody, lineOf, answerOf }
+module.exports = { BUDGET_CHARS, IMAGE_CHARS, INSTRUCTIONS, SCHEMA, ERROR_TEXTS, LINE_MAX, textBudget, cutParts, renderPart, requestBody, lineOf, answerOf, senderNames, restoreNames }

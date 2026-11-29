@@ -120,6 +120,8 @@ function fakeFm() {
   }
   let pid = 40000
   fm.start = (socket) => {
+    // Which child this server is (0 = the first spawn): `fm.health(index)` may answer per child.
+    const index = fm.children.length
     const sockets = new Set()
     const exitListeners = []
     let exited = false
@@ -134,7 +136,8 @@ function fakeFm() {
           res.writeHead(a.status, { 'content-type': 'application/json' })
           res.end(JSON.stringify(a.json))
         }
-        if (req.method === 'GET' && req.url === '/health') return send(fm.health())
+        // A health answer may be a promise too (a check still out when the test acts).
+        if (req.method === 'GET' && req.url === '/health') return Promise.resolve(fm.health(index)).then(send)
         if (req.method === 'POST' && req.url === '/v1/chat/completions') {
           const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
           fm.requests.push(body)
@@ -156,7 +159,8 @@ function fakeFm() {
       if (exited) return
       exited = true
       server.close()
-      for (const s of sockets) s.destroy()
+      // `lingerOnExit`: the dying child's open connections stay open (a request on one waits for its deadline).
+      if (!fm.lingerOnExit) for (const s of sockets) s.destroy()
       setImmediate(() => exitListeners.forEach((l) => l(e)))
     }
     const child = {
@@ -173,7 +177,12 @@ function fakeFm() {
         exitListeners.push(l)
         return () => {}
       },
-      kill: () => exit({ code: null, signal: 'SIGKILL' }),
+      // `fm.slowKill`: a kill is recorded and the exit waits for the test's `child.exit()` (a real exit comes later).
+      kills: 0,
+      kill: () => {
+        child.kills++
+        if (!fm.slowKill) exit({ code: null, signal: 'SIGKILL' })
+      },
       exit: (code) => exit({ code, signal: null }),
       get exited() {
         return exited
@@ -193,7 +202,8 @@ function fakeProcesses(fm) {
     spawned,
     spawn(argv, opts) {
       spawned.push({ argv: [...argv], opts })
-      if (fm.noFm) throw new Error('spawn fm ENOENT')
+      // The host's own text for a program it cannot start (src/host/ctx/processes.ts).
+      if (fm.noFm) throw new Error('processes: cannot run fm')
       return fm.start(argv[3])
     },
   }
@@ -314,6 +324,8 @@ function cleanup() {
     try {
       w.fmw.dispose()
     } catch {}
+    // A child whose kill waits for the test (`slowKill`) still ends, so no fake server holds the run open.
+    for (const c of w.fm.children) c.exit(null)
   }
   for (const r of roots.splice(0)) fs.rmSync(r, { recursive: true, force: true })
 }

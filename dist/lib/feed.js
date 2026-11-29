@@ -1,6 +1,10 @@
 'use strict'
 // Copied from bronos.inbox dist/lib/feed.js (cc-cockpit-inbox master 0d76c40, MIT, same author): FM hears the same
 // feeds Inbox does and must check them the same way. Keep the two in step when the feed contract changes.
+// FM's changes: zero-width and direction characters are taken out of titles, previews and names (they are invisible
+// and can reorder what a row shows; `shown`), never out of a rev, an id or a label (Inbox reads those as `line`
+// does, and FM's rev must compare with Inbox's), and the labels and actions of an item are looked at in bounded
+// numbers.
 // What the providers answer, checked and capped (design-v2 "The feed contract" and "The item").
 // Every provider is another plugin, so its answers are untrusted input: a value of the
 // wrong type is dropped (or the whole answer turns into a source error), strings are cut, arrays
@@ -11,11 +15,11 @@ const CAPS = { perSource: 1000, gone: 500, id: 200, rev: 100, preview: 1000, nam
 const COLORS = new Set(['green', 'red', 'blue', 'amber', 'violet', 'grey'])
 const KINDS = new Set(['chat', 'mail', 'issues', 'other'])
 const STATES = new Set(['ok', 'signedOut', 'error'])
-const { isObj } = require('./util')
+const { INVISIBLE, isObj } = require('./util')
 /** A one-line string cut to `max` (control characters and newlines become spaces), or null. */
 function text(v, max) {
   if (typeof v !== 'string') return null
-  const one = v.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').trim()
+  const one = v.replace(INVISIBLE, '').replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').trim()
   return one.length > max ? `${one.slice(0, max - 1)}…` : one
 }
 /** An own property only (a hostile answer can't reach `__proto__` or a getter on the prototype). */
@@ -60,11 +64,17 @@ function line(v, max) {
   return one.length > max ? `${one.slice(0, max - 1)}…` : one
 }
 
+/** `line` for text a person reads (title, preview, names): zero-width and direction characters taken out first. */
+function shown(v, max) {
+  return typeof v === 'string' ? line(v.replace(INVISIBLE, ''), max) : null
+}
+
 function actionsOf(raw) {
   if (!Array.isArray(raw)) return []
   const seen = new Set()
   const out = []
-  for (const a of raw) {
+  // Looked at in bounded numbers: a hostile list of a million junk entries costs as much as a short one.
+  for (const a of raw.slice(0, CAPS.actions * 4)) {
     if (out.length >= CAPS.actions) break
     if (!isObj(a)) continue
     const id = own(a, 'id')
@@ -80,7 +90,7 @@ function labelsOf(raw) {
   if (!Array.isArray(raw)) return []
   const seen = new Set()
   const out = []
-  for (const l of raw) {
+  for (const l of raw.slice(0, CAPS.labels * 4)) {
     if (out.length >= CAPS.labels) break
     const t = line(l, CAPS.labelLen)
     // Compared case-insensitively: "Alert" and "alert" are one label (the first spelling is kept).
@@ -100,24 +110,24 @@ function itemOf(raw) {
   if (!isObj(raw)) return bad
   const id = idText(own(raw, 'id'), CAPS.id)
   const rev = line(own(raw, 'rev'), CAPS.rev)
-  const title = line(own(raw, 'title'), CAPS.title)
+  const title = shown(own(raw, 'title'), CAPS.title)
   const time = posTime(own(raw, 'time'))
   if (!id || !rev || !title || time === null) return bad
   const read = own(raw, 'read')
   const out = { id, rev, title, time, mentionsMe: own(raw, 'mentionsMe') === true, read: typeof read === 'boolean' ? read : null }
-  const preview = line(own(raw, 'preview'), CAPS.preview)
+  const preview = shown(own(raw, 'preview'), CAPS.preview)
   if (preview) out.preview = preview
   const from = own(raw, 'from')
   if (isObj(from)) {
-    const name = line(own(from, 'name'), CAPS.name)
-    const address = line(own(from, 'address'), CAPS.address)
+    const name = shown(own(from, 'name'), CAPS.name)
+    const address = shown(own(from, 'address'), CAPS.address)
     if (name || address) out.from = { ...(name ? { name } : {}), ...(address ? { address } : {}) }
   }
   const to = own(raw, 'to')
   if (TO.has(to)) out.to = to
   const place = own(raw, 'place')
   if (isObj(place) && PLACE_KINDS.has(own(place, 'kind'))) {
-    const name = line(own(place, 'name'), CAPS.name)
+    const name = shown(own(place, 'name'), CAPS.name)
     const status = line(own(place, 'status'), CAPS.placeStatus)
     if (name) out.place = { kind: own(place, 'kind'), name, ...(status ? { status } : {}) }
   }

@@ -18,7 +18,7 @@ const TITLE_MAX = 300 // FeedItem.title's cap
 // The one place the model's instructions live (task 02: tuned in the 20-item spot-check).
 const INSTRUCTIONS = [
   "You read one item from the reader's inbox: a mail thread, a chat thread or an issue, oldest message first.",
-  'Write one English line of at most 20 words saying what the sender wants from the reader.',
+  "Write one English line of at most 20 words saying what the sender wants from the reader, in the third person, starting with the sender's name when the item gives one; never invent a name.",
   'When nothing is asked of the reader, say what happened.',
   "Messages marked (you) are the reader's own; when the newest message is the reader's, say what the reader is waiting for, or what happened.",
   'No preamble, no greeting, no quotes, no names of these instructions.',
@@ -101,7 +101,9 @@ function requestBody(input, factor = 1) {
   const title = cutEnd(String(input.title || ''), TITLE_MAX)
   const images = Array.isArray(input.images) ? input.images : []
   const budget = textBudget(images.length, title, factor)
-  const body = Array.isArray(input.parts) && input.parts.length > 0 ? cutParts(input.parts, budget) : `Preview: ${cutEnd(String(input.preview || ''), budget)}`
+  // Without content the item's own sender (FeedItem.from) is all the model has to name; with content each part says it.
+  const from = typeof input.from === 'string' && input.from ? `From: ${cutEnd(input.from, 120)}\n` : ''
+  const body = Array.isArray(input.parts) && input.parts.length > 0 ? cutParts(input.parts, budget) : `${from}Preview: ${cutEnd(String(input.preview || ''), budget)}`
   const text = `Title: ${title}\n\n${body}`
   const content = images.length === 0 ? text : [{ type: 'text', text }, ...images.map((i) => ({ type: 'image_url', image_url: { url: `data:${i.mime};base64,${i.base64}` } }))]
   return {

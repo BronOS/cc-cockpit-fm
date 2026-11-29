@@ -123,7 +123,10 @@ function createEngine(deps) {
     const fresh = new Map()
     if (view) {
       const hasContent = view.features.has('content')
-      for (const it of view.items) fresh.set(keyOf(pluginId, it.id), { source: pluginId, id: it.id, rev: it.rev, time: it.time, title: it.title, preview: it.preview || '', hasContent })
+      for (const it of view.items) {
+        const from = it.from ? it.from.name || it.from.address || '' : ''
+        fresh.set(keyOf(pluginId, it.id), { source: pluginId, id: it.id, rev: it.rev, time: it.time, title: it.title, preview: it.preview || '', from, hasContent })
+      }
     }
     for (const [key, it] of items) {
       if (it.source !== pluginId || fresh.has(key)) continue
@@ -297,7 +300,7 @@ function createEngine(deps) {
       if (await fromCache(q)) return
       const it = items.get(keyOf(q.source, q.id))
       const useContent = it.hasContent && !q.fallback
-      let input = { title: it.title, preview: it.preview }
+      let input = { title: it.title, preview: it.preview, from: it.from }
       if (useContent) {
         const got = await fetchContent(q, it)
         if (!live(q)) return

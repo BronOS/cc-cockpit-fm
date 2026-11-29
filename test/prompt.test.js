@@ -28,9 +28,9 @@ test('request: model system, stream false, temperature 0, the json_schema format
   }
 })
 
-test('request: without content, title plus preview', () => {
-  const t = userText(p.requestBody({ title: 'Deploy', preview: 'Can you confirm Friday?' }))
-  assert.equal(t, 'Title: Deploy\n\nPreview: Can you confirm Friday?')
+test('request: without content, title plus preview, and the item\'s sender when it has one', () => {
+  assert.equal(userText(p.requestBody({ title: 'Deploy', preview: 'Can you confirm Friday?' })), 'Title: Deploy\n\nPreview: Can you confirm Friday?')
+  assert.equal(userText(p.requestBody({ title: 'Deploy', from: 'Dana', preview: 'Can you confirm Friday?' })), 'Title: Deploy\n\nFrom: Dana\nPreview: Can you confirm Friday?')
 })
 
 test('request: the title is prepended to content (A8) and the reader\'s own messages are marked (you) (A7)', () => {

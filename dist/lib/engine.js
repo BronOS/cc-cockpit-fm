@@ -77,6 +77,8 @@ function createEngine(deps) {
   let immediate = false
   let disposed = false
   let batch = { requests: 0, hits: 0 }
+  /** Armed start: a full `sync` is owed once the feeds answered and the cache was read for every item. */
+  let pendingSync = false
 
   const sources = () => (typeof deps.sources === 'function' ? deps.sources() : deps.sources)
   const noteError = (category, code) => {
@@ -228,8 +230,18 @@ function createEngine(deps) {
     return { entry: best, soonest }
   }
 
+  const unlooked = () => {
+    for (const q of queue.values()) if (!q.looked) return true
+    return false
+  }
+
   async function pump() {
-    if (busy || disposed || !collected || paused()) return
+    if (busy || disposed || !collected) return
+    if (pendingSync && (paused() || !unlooked())) {
+      pendingSync = false
+      emit('sync', { annotations: paused() ? [] : current() })
+    }
+    if (paused()) return
     const { entry, soonest } = pick()
     if (!entry) {
       if (soonest !== Infinity) wakeAt(soonest)
@@ -423,6 +435,28 @@ function createEngine(deps) {
         wake()
       }
       return { annotations: paused() ? [] : current() }
+    },
+    /**
+     * Start without a `snapshot()` call: a collector asked in an earlier life of this plugin in this project. After
+     * a reload of this plugin the app may merge its leave and join into one change, so the collector still counts
+     * it as a member and never asks the new instance. Once `ready` (the feeds' snapshots) and the cache reads are
+     * done, a full `sync` gives the collector this instance's set.
+     */
+    arm(ready) {
+      if (disposed) return
+      if (!collected) {
+        collected = true
+        try {
+          if (deps.onCollect) deps.onCollect()
+        } catch (e) {
+          log.warn(`start: ${why(e)}`)
+        }
+      }
+      const owe = () => {
+        pendingSync = true
+        wake()
+      }
+      Promise.resolve(ready).then(owe, owe)
     },
     /** Paused changed: a `sync` with nothing (the rows go back to previews) or with the cached lines again. */
     pausedChanged() {

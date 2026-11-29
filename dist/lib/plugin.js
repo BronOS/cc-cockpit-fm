@@ -51,15 +51,39 @@ function start(ctx, opts = {}) {
     // An app before 0.9.7 refuses `collects` at load; anything else here means no feeds: run with none.
     log.warn(`useAll(${FEED}): ${why(e)}`)
   }
+  let feedsReady = Promise.resolve()
   if (set) {
     sources = createSources(set, { log, clock, onChange: (pluginId) => engine.reconcile(pluginId) })
-    void sources.start().catch((e) => log.warn(`feeds: ${why(e)}`))
+    feedsReady = sources.start().catch((e) => log.warn(`feeds: ${why(e)}`))
+  }
+
+  // "Armed": a collector has called snapshot() in this project before. Kept in the project's storage, so it
+  // survives this plugin's reloads and a project without Inbox never arms. An armed FM starts at activation (the
+  // app may merge a reload's leave and join, and then the collector never asks the new instance).
+  const storage = ctx.storage && typeof ctx.storage.get === 'function' ? ctx.storage : null
+  let armed = false
+  if (storage) {
+    storage.get('armed').then(
+      (v) => {
+        if (v !== true || armed) return
+        armed = true
+        log.info('armed: starting without a snapshot() call')
+        engine.arm(feedsReady)
+      },
+      (e) => log.warn(`storage: ${why(e)}`)
+    )
   }
 
   ctx.services.provide(ANNOTATE, {
     describe: async () => ({ label: 'Summary' }),
     features: async () => [],
-    snapshot: async () => engine.snapshot(),
+    snapshot: async () => {
+      if (!armed && storage) {
+        armed = true
+        storage.set('armed', true).catch((e) => log.warn(`storage: ${why(e)}`))
+      }
+      return engine.snapshot()
+    },
   })
 
   let wasPaused = paused()

@@ -326,6 +326,32 @@ test('socket: a request cut on the socket twice while /health answers is retried
   w.dispose()
 })
 
+test('armed: after a reload with no second snapshot() call, FM starts, syncs its set and annotates', async () => {
+  const appStorage = fakeAppStorage()
+  const storage = fakeAppStorage()
+  const items = [item('a', 'r1', 30)]
+  const w1 = makeWindow({ appStorage, storage, sources: [fakeSource('acme.mail', items, { features: [] })] })
+  await w1.collect()
+  await until(() => w1.annotations().length === 1)
+  assert.equal(storage.map.get('armed'), true)
+  w1.dispose()
+  // The reloaded instance: same project storage, same cache, and nobody calls snapshot().
+  const mail = fakeSource('acme.mail', items, { features: [] })
+  const w2 = makeWindow({ appStorage, storage, sources: [mail] })
+  await w2.waitReady()
+  await until(() => w2.events('sync').length === 1, 'the full sync')
+  assert.deepEqual(w2.events('sync')[0].annotations.map((a) => a.id), ['a'])
+  assert.equal(w2.fm.requests.length, 0, 'from the cache')
+  mail.items.push(item('b', 'r1', 40))
+  w2.set.emit('acme.mail', 'item', item('b', 'r1', 40))
+  await until(() => w2.annotations().length === 1, 'a new item annotated')
+  // A project where no collector ever asked stays idle.
+  const w3 = makeWindow({ appStorage, sources: [fakeSource('acme.mail', items, { features: [] })] })
+  await turns(200)
+  assert.equal(w3.processes.spawned.length, 0)
+  assert.equal(w3.events('sync').length, 0)
+})
+
 test('stale: an answer for a rev that moved on during the request is cached, not emitted', async () => {
   const fm = fakeFm()
   const g = gate()

@@ -255,12 +255,13 @@ function fakeFeedSet(sources = []) {
   }
 }
 
-function fakeCtx({ appStorage, set, processes, paused = false }) {
+function fakeCtx({ appStorage, storage, set, processes, paused = false }) {
   const ctx = {
     api: 1,
     pluginId: 'bronos.fm',
     settings: { app: { paused }, project: {} },
     appStorage,
+    storage,
     processes,
     lines: [],
     emitted: [],
@@ -326,7 +327,8 @@ function makeWindow(opts = {}) {
   const fm = opts.fm || fakeFm()
   const set = fakeFeedSet(opts.sources || [])
   const processes = opts.processes === null ? undefined : opts.processes || fakeProcesses(fm)
-  const ctx = fakeCtx({ appStorage: opts.appStorage || fakeAppStorage(), set, processes, paused: opts.paused })
+  // `storage`: the project's ctx.storage (same get/set/delete/keys shape); share one to stand for a reload.
+  const ctx = fakeCtx({ appStorage: opts.appStorage || fakeAppStorage(), storage: opts.storage || fakeAppStorage(), set, processes, paused: opts.paused })
   const base = opts.base || socketRoot()
   const fmw = start(ctx, { clock, bases: [base], pid: opts.pid || process.pid })
   const w = {
@@ -344,13 +346,18 @@ function makeWindow(opts = {}) {
     /** Call snapshot() (as Inbox does) and wait for the fake model to be ready. */
     async collect() {
       const snap = await w.annotate.snapshot()
+      await w.waitReady()
+      return snap
+    },
+    /** Wait for the fake model to be ready (after a snapshot() or an armed start). */
+    async waitReady() {
+      await until(() => w.processes && w.processes.spawned.length > 0, 'the child spawned')
       // The first health check may race the fake server's listen; then the next one is 2 s later on the clock.
       for (let i = 0; i < 20 && !fmw.serve.ready(); i++) {
         await until(() => fmw.serve.ready(), 'a health check', 500).catch(() => {})
         if (!fmw.serve.ready()) await clock.advance(2000)
       }
       if (!fmw.serve.ready()) throw new Error(`model not ready: ${JSON.stringify(fmw.serve.status())}`)
-      return snap
     },
     dispose: () => fmw.dispose(),
   }

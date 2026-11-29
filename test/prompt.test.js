@@ -146,6 +146,30 @@ test('names: a sender name with letters outside the Latin script goes to the mod
   assert.equal(p.restoreNames('José asks.', input), 'José asks.')
 })
 
+test('names: placeholders never collide with text or names in the item, and come back whole and in one pass', () => {
+  const oleg = String.fromCharCode(0x41e, 0x43b, 0x435, 0x433)
+  const nikos = String.fromCharCode(0x39d, 0x3af, 0x3ba, 0x3bf, 0x3c2)
+  // A real sender called "Sender A", and mail text naming "Sender AB" and "Sender B".
+  const input = { title: 'Deploy', parts: [{ from: 'Sender A', text: 'ping Sender AB and Sender B' }, { from: oleg, text: 'Yes' }, { from: `Sender D ${nikos}`, text: 'Me too' }, { from: nikos, text: 'And me' }] }
+  const names = p.senderNames(input)
+  const all = JSON.stringify(input)
+  for (const ph of names.values()) assert.ok(!all.includes(ph), `${ph} is in the item`)
+  const ph = (real) => names.get(real)
+  const line = `Sender A thanks ${ph(oleg)}, ${ph(`Sender D ${nikos}`)} and ${ph(nikos)}; Sender AB is copied.`
+  assert.equal(p.restoreNames(line, input), `Sender A thanks ${oleg}, Sender D ${nikos} and ${nikos}; Sender AB is copied.`)
+  // Whole tokens only: a placeholder inside a longer word stays as it is.
+  assert.equal(p.restoreNames(`${ph(oleg)}X asks`, input), `${ph(oleg)}X asks`)
+})
+
+test('names: the line is restored before it is cut, so a name near the end is never left as a cut placeholder', () => {
+  const oleg = String.fromCharCode(0x41e, 0x43b, 0x435, 0x433)
+  const input = { title: 'T', parts: [{ from: oleg, text: 'x' }] }
+  const ph = p.senderNames(input).get(oleg)
+  const a = p.answerOf(200, lineAnswer(`${'w'.repeat(190)} ${ph} asks.`).json, (raw) => p.restoreNames(raw, input))
+  assert.equal(a.line, `${'w'.repeat(190)} ${oleg} asks.`.slice(0, 199) + '…')
+  assert.ok(a.line.includes(oleg))
+})
+
 test('answer: the line is cut at 199 without splitting a surrogate pair; invisible and direction characters go', () => {
   const emoji = String.fromCodePoint(0x1f600)
   assert.equal(p.lineOf('a'.repeat(198) + emoji + 'tail'), 'a'.repeat(198) + '…')

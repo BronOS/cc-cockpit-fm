@@ -341,6 +341,44 @@ test('timeouts: a request that times out restarts fm serve (it stays wedged); tw
   w.dispose()
 })
 
+test('timeouts: a timeout is retried at 1 minute whatever retries came before it', async () => {
+  const fm = fakeFm()
+  let n = 0
+  fm.chat = () => {
+    n++
+    if (n === 1) return { status: 503, json: {} }
+    if (n === 2) return { hang: true }
+    return lineAnswer('Fine.')
+  }
+  const w = makeWindow({ fm, sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
+  await w.collect()
+  await until(() => fm.requests.length === 1)
+  await w.clock.advance(RETRY_MS[0])
+  await until(() => fm.requests.length === 2, 'the second try')
+  await w.clock.advance(REQUEST_MS)
+  await w.clock.advance(10000)
+  await w.clock.advance(RETRY_MS[0])
+  await until(() => w.annotations().length === 1, 'asked again 1 minute after the timeout', 2000)
+  w.dispose()
+})
+
+test('timeouts: an item with nothing to read (already title + preview) gets two timeouts, not four', async () => {
+  const fm = fakeFm()
+  fm.chat = () => ({ hang: true })
+  const mail = fakeSource('acme.mail', [item('a', 'r1', 30)], { content: () => ({ rev: 'r1', parts: [] }) })
+  const w = makeWindow({ fm, sources: [mail] })
+  await w.collect()
+  await until(() => fm.requests.length === 1)
+  for (let i = 0; i < 4; i++) {
+    await w.clock.advance(REQUEST_MS)
+    await w.clock.advance(10000)
+    await w.clock.advance(RETRY_MS[0])
+  }
+  assert.equal(fm.requests.length, 2)
+  assert.equal(JSON.parse((await w.status()).stdout).counters.noLine.timeout, 1)
+  w.dispose()
+})
+
 test('unload: when the host has already dropped FM\'s declarations, a refused providers() changes nothing and nothing is emitted', async () => {
   const w = makeWindow({ sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
   await w.collect()

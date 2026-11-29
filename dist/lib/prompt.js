@@ -22,27 +22,51 @@ const TITLE_MAX = 300 // FeedItem.title's cap
 // and the server stays wedged for every later request until it is restarted. The model writes the placeholder
 // like any Latin name. Every non-Latin name is replaced, not only those two scripts: nobody measured the rest.
 const NON_LATIN_LETTER = /[^\P{L}\p{Script=Latin}]/u
-const placeholder = (i) => `Sender ${i < 26 ? String.fromCharCode(65 + i) : `Z${i}`}`
+const placeholder = (i) => 'Sender ' + (i < 26 ? String.fromCharCode(65 + i) : 'Z' + i)
 
-/** real name -> placeholder for the senders of `input` that need one (the same input always gives the same map). */
+/**
+ * real name -> placeholder for the senders of `input` that need one. A placeholder never occurs anywhere in the
+ * item's text or names (a real sender called "Sender A", or mail text naming one, would be rewritten on the way
+ * back). The same input always gives the same map, so the request and the restore agree.
+ */
 function senderNames(input) {
   const names = new Map()
+  const parts = Array.isArray(input.parts) && input.parts.length > 0 ? input.parts : null
+  const reals = []
   const add = (n) => {
-    if (typeof n === 'string' && n && !names.has(n) && NON_LATIN_LETTER.test(n)) names.set(n, placeholder(names.size))
+    if (typeof n === 'string' && n && !reals.includes(n) && NON_LATIN_LETTER.test(n)) reals.push(n)
   }
-  if (Array.isArray(input.parts) && input.parts.length > 0) for (const p of input.parts) add(p.from)
+  if (parts) for (const p of parts) add(p.from)
   else add(input.from)
+  if (reals.length === 0) return names
+  const texts = [input.title, input.preview, input.from]
+  if (parts) for (const p of parts) texts.push(p.text, p.from)
+  const hay = texts.filter((s) => typeof s === 'string').join('\n')
+  let i = 0
+  for (const real of reals) {
+    let ph
+    do ph = placeholder(i++)
+    while (hay.includes(ph))
+    names.set(real, ph)
+  }
   return names
 }
 
-/** The model's line with each placeholder put back to the real name (then cut again). */
+const escapeRe = (s) => s.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&')
+
+/**
+ * The model's line with each placeholder put back to the real name: whole tokens only (not inside a longer word),
+ * in one pass over the line (a real name that contains a placeholder is never rewritten again). Not cut: the
+ * caller cuts after, so a name near the end is never left as a cut placeholder.
+ */
 function restoreNames(line, input) {
   if (typeof line !== 'string') return line
-  const names = [...senderNames(input)].sort((a, b) => b[1].length - a[1].length)
-  if (names.length === 0) return line
-  let out = line
-  for (const [real, ph] of names) out = out.split(ph).join(real)
-  return lineOf(out) || line
+  const names = senderNames(input)
+  if (names.size === 0) return line
+  const back = new Map([...names].map(([real, ph]) => [ph, real]))
+  const alts = [...back.keys()].sort((a, b) => b.length - a.length).map(escapeRe).join('|')
+  const re = new RegExp('(?<![\\p{L}\\p{N}])(?:' + alts + ')(?![\\p{L}\\p{N}])', 'gu')
+  return line.replace(re, (m) => back.get(m))
 }
 
 // The one place the model's instructions live.
@@ -177,9 +201,10 @@ const errorMessage = (body) => {
  * rev: guardrail, refusal, filter, empty, bad); `{ kind: 'overflow' }`; `{ kind: 'retry', code }` (anything
  * else: an unknown 500 is retried, never cached as no line). Only the model's own message content being unreadable
  * (`bad`) is final; a 200 that is not JSON or has no choice or message is a glitch of the server and is retried.
- * `body` is the parsed JSON or null. Never throws.
+ * `body` is the parsed JSON or null. `restore(raw)`, when given, maps the model's raw line before it is cleaned and
+ * cut (the sender names put back). Never throws.
  */
-function answerOf(status, body) {
+function answerOf(status, body, restore) {
   if (status === 200) {
     const choices = isObj(body) ? own(body, 'choices') : null
     const choice = Array.isArray(choices) ? choices[0] : null
@@ -198,7 +223,8 @@ function answerOf(status, body) {
       return { kind: 'noLine', why: 'bad' }
     }
     if (!isObj(parsed)) return { kind: 'noLine', why: 'bad' }
-    const line = lineOf(own(parsed, 'line'))
+    const raw = own(parsed, 'line')
+    const line = lineOf(restore && typeof raw === 'string' ? restore(raw) : raw)
     if (!line) return { kind: 'noLine', why: 'empty' }
     return { kind: 'line', line, labels: own(parsed, 'needsReply') === true ? ['needs-reply'] : [] }
   }

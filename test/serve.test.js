@@ -235,6 +235,28 @@ test('logs: the reason /health gives is kept for the status, never written to th
   w.dispose()
 })
 
+test('restart: a retiring child is never ready again (its late health answer is ignored), and a second restart() is a no-op', async () => {
+  const fm = fakeFm()
+  fm.slowKill = true
+  const w = makeWindow({ fm })
+  await w.collect()
+  let release
+  fm.health = (i) => (i === 0 ? new Promise((r) => (release = () => r(REAL.health))) : REAL.health)
+  w.fmw.serve.trouble()
+  await until(() => release, 'a check out')
+  w.fmw.serve.restart()
+  w.fmw.serve.restart()
+  assert.equal(fm.children[0].kills, 1)
+  release()
+  await turns(50)
+  assert.notEqual(w.fmw.serve.status().state, 'ready', 'the retiring child answered, but must not be used')
+  fm.children[0].exit(null)
+  await w.clock.advance(T.restartMin)
+  await until(() => w.fmw.serve.ready(), 'the new child ready')
+  assert.equal(w.processes.spawned.length, 2)
+  w.dispose()
+})
+
 test('health: the real body shape reads as ready', async () => {
   const fm = fakeFm()
   fm.health = () => REAL.health

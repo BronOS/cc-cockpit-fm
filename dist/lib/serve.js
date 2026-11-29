@@ -107,7 +107,7 @@ function createServe(opts) {
   const pid = opts.pid || process.pid
   const bases = opts.bases || [os.tmpdir(), '/tmp']
   const argv0 = opts.argv0 || 'fm'
-  const s = { state: 'idle', reason: '', child: null, dir: null, socket: null, spawnedAt: 0, connected: false, restarts: 0, backoff: 0, timer: null, checkingChild: null, fails: 0, stopped: false, started: false, lastExit: null }
+  const s = { state: 'idle', reason: '', child: null, dir: null, socket: null, spawnedAt: 0, connected: false, restarts: 0, backoff: 0, timer: null, checkingChild: null, retiring: null, fails: 0, stopped: false, started: false, lastExit: null }
 
   const set = (state, reason = '') => {
     if (s.state === state && s.reason === reason) return
@@ -179,6 +179,7 @@ function createServe(opts) {
   function onExit(child, dir, exit) {
     removeDir(dir)
     if (s.child !== child) return
+    s.retiring = null
     const upFor = clock.now() - s.spawnedAt
     Object.assign(s, { child: null, dir: null, socket: null, lastExit: { code: exit && exit.code, signal: exit && exit.signal } })
     if (s.stopped) return
@@ -194,14 +195,15 @@ function createServe(opts) {
 
   /** One health check, then the next one scheduled by the cadence. */
   async function check() {
-    if (s.stopped || !s.child || s.checkingChild === s.child) return
+    // A retiring child (killed, its exit not seen yet) is never checked or made ready again.
+    if (s.stopped || !s.child || s.checkingChild === s.child || s.retiring === s.child) return
     const child = s.child
     s.checkingChild = child
     let next = null
     let killed = false
     try {
       const r = await request(s.socket, { method: 'GET', path: '/health', timeoutMs: T.healthMs, clock })
-      if (s.child !== child || s.stopped) return
+      if (s.child !== child || s.stopped || s.retiring === child) return
       s.connected = true
       s.fails = 0
       const models = isObj(r.json) ? own(r.json, 'models') : null
@@ -209,7 +211,7 @@ function createServe(opts) {
       if (r.status === 200 && sys && own(sys, 'available') === true) set('ready')
       else set('notReady', short(sys && own(sys, 'reason')) || `health answered ${r.status}`)
     } catch (e) {
-      if (s.child !== child || s.stopped) return
+      if (s.child !== child || s.stopped || s.retiring === child) return
       if (!s.connected && clock.now() - s.spawnedAt >= T.noSocketAfter) {
         // fm serve runs on without a socket when it cannot make one (a too-long path): kill it, the exit restarts it.
         set('starting', 'no socket')
@@ -228,7 +230,7 @@ function createServe(opts) {
       }
     } finally {
       if (s.checkingChild === child) s.checkingChild = null
-      if (s.child === child && !s.stopped && !killed) {
+      if (s.child === child && !s.stopped && !killed && s.retiring !== child) {
         const early = clock.now() - s.spawnedAt < T.earlyFor || !s.connected || s.fails > 0
         next = early ? T.earlyEvery : T.lateEvery
         later(next, check)
@@ -258,8 +260,12 @@ function createServe(opts) {
     },
     /** A request timed out: fm serve stays wedged after one (measured), so kill it; the exit restarts it. */
     restart() {
-      if (!s.child || s.stopped) return
+      // Once per child: a second call while the first kill's exit is pending does nothing.
+      if (!s.child || s.stopped || s.retiring === s.child) return
       const child = s.child
+      s.retiring = child
+      clock.clearTimeout(s.timer)
+      s.timer = null
       set('starting', 'restarting: a request timed out')
       log.warn('fm: a request timed out: restarting fm serve')
       try {

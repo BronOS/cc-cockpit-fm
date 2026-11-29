@@ -352,9 +352,11 @@ function createEngine(deps) {
         // preview at once, and a preview request that times out twice is "no line" for this rev.
         if (!live(q)) return
         q.timeouts = (q.timeouts || 0) + 1
-        if (q.timeouts < 2) return retry(q, it)
+        // Its own schedule: 1 minute, whatever other retries came before.
+        if (q.timeouts < 2) return void (q.notBefore = clock.now() + RETRY_MS[0])
         q.timeouts = 0
-        if (!q.fallback && it.hasContent) {
+        // By what this request really was: only a content request has title + preview left to try.
+        if (basis === 'content') {
           q.fallback = true
           q.attempts = 0
           q.notBefore = 0
@@ -453,9 +455,9 @@ function createEngine(deps) {
         return q.socketFails >= 2 ? { kind: 'retry' } : { kind: 'later' }
       }
       q.socketFails = 0
-      const a = answerOf(res.status, res.json)
-      // The model wrote placeholders for non-Latin sender names (lib/prompt.js): the real names go back in.
-      if (a.kind === 'line') a.line = restoreNames(a.line, input)
+      // The model wrote placeholders for non-Latin sender names (lib/prompt.js): the real names go back in before
+      // the line is cut.
+      const a = answerOf(res.status, res.json, (raw) => restoreNames(raw, input))
       if (a.kind === 'overflow') {
         if (factor === 1) {
           counters.overflowRetries++

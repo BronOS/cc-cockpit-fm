@@ -136,7 +136,8 @@ function fakeFm() {
           res.writeHead(a.status, { 'content-type': 'application/json' })
           res.end(JSON.stringify(a.json))
         }
-        if (req.method === 'GET' && req.url === '/health') return send(fm.health(index))
+        // A health answer may be a promise too (a check still out when the test acts).
+        if (req.method === 'GET' && req.url === '/health') return Promise.resolve(fm.health(index)).then(send)
         if (req.method === 'POST' && req.url === '/v1/chat/completions') {
           const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
           fm.requests.push(body)
@@ -176,7 +177,12 @@ function fakeFm() {
         exitListeners.push(l)
         return () => {}
       },
-      kill: () => exit({ code: null, signal: 'SIGKILL' }),
+      // `fm.slowKill`: a kill is recorded and the exit waits for the test's `child.exit()` (a real exit comes later).
+      kills: 0,
+      kill: () => {
+        child.kills++
+        if (!fm.slowKill) exit({ code: null, signal: 'SIGKILL' })
+      },
       exit: (code) => exit({ code, signal: null }),
       get exited() {
         return exited
@@ -318,6 +324,8 @@ function cleanup() {
     try {
       w.fmw.dispose()
     } catch {}
+    // A child whose kill waits for the test (`slowKill`) still ends, so no fake server holds the run open.
+    for (const c of w.fm.children) c.exit(null)
   }
   for (const r of roots.splice(0)) fs.rmSync(r, { recursive: true, force: true })
 }

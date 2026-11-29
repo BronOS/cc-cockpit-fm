@@ -142,14 +142,15 @@ function restoreNames(line, input) {
   const names = senderNames(input)
   if (names.size === 0) return line
   // A word character next to it (a letter, digit, combining mark or underscore) makes it part of a longer word.
-  const token = (alts) => new RegExp('(?<![\\p{L}\\p{N}\\p{M}_])(?:' + alts + ')(?![\\p{L}\\p{N}\\p{M}_])', 'gu')
+  const token = (alts, flags = 'gu') => new RegExp('(?<![\\p{L}\\p{N}\\p{M}_])(?:' + alts + ')(?![\\p{L}\\p{N}\\p{M}_])', flags)
   const hay = itemText(input)
   const back = new Map()
   const shared = new Set()
   const offer = (form, real, whole) => {
     if (!form) return
     if (back.has(form) && back.get(form) !== real) shared.add(form)
-    else if (whole || !token(escapeRe(form)).test(hay)) back.set(form, real)
+    // In any case: the item's "mark" blocks Марк's "Mark", a Latin sender "oleg" blocks Олег's "Oleg".
+    else if (whole || !token(escapeRe(form), 'giu').test(hay)) back.set(form, real)
   }
   // Full names first. A placeholder is absent from the item by choice; a Latin full name the item already holds
   // belongs to someone else too (a sender "Oleg" beside "Олег"), so it stays Latin.

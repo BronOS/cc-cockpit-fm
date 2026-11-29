@@ -228,6 +228,13 @@ test('names: a transliterated word that the item already holds in Latin (another
   assert.equal(r('Oleg asks.'), 'Oleg asks.')
   assert.equal(r('Petrov asks.'), 'Петров asks.')
   assert.equal(r('Oleg Petrov asks Oleg Smith.'), 'Олег Петров asks Oleg Smith.')
+  // In any case: the item's "mark" (a word) blocks Марк, a Latin sender "oleg" blocks Олег; a full name still comes back.
+  const mark = { title: 'Invoice', parts: [{ from: 'Марк', text: 'Please mark the invoice paid.' }] }
+  assert.equal(p.restoreNames('Mark the invoice paid.', mark), 'Mark the invoice paid.')
+  const lower = { title: 'T', parts: [{ from: 'oleg', text: 'x' }, { from: 'Олег', text: 'y' }] }
+  assert.equal(p.restoreNames('Oleg asks.', lower), 'Oleg asks.')
+  const full = { title: 'Invoice', parts: [{ from: 'Марк Соколов', text: 'Please mark the invoice paid.' }] }
+  assert.equal(p.restoreNames('Mark Sokolov asks; Mark waits.', full), 'Марк Соколов asks; Mark waits.')
   // A one-word name whose Latin form is another sender's name has no longer form: it stays Latin.
   const same = { title: 'T', parts: [{ from: 'Oleg', text: 'x' }, { from: 'Олег', text: 'y' }] }
   assert.equal(p.restoreNames('Oleg asks.', same), 'Oleg asks.')

@@ -5,6 +5,7 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const { createCache, cacheKey, entryOf, KEEP, PRUNE_ABOVE, PRUNE_EVERY, CLAIM_MS } = require('../dist/lib/cache')
 const { fakeAppStorage, fakeClock } = require('./helpers')
+const { PROMPT_VERSION } = require('../dist/lib/prompt')
 
 const entry = (id, rev = 'r1') => ({ source: 'acme.mail', id, rev, line: `line ${id}`, labels: [], basis: 'preview' })
 
@@ -21,6 +22,20 @@ test('cache: one hashed key per (source, id) under the 200 cap; the value checke
   assert.equal(entryOf(storage.map.get(k), 'acme.mail', 'other'), null)
   assert.equal(entryOf({ ...storage.map.get(k), basis: 'guess' }, 'acme.mail', longId), null)
   assert.equal(entryOf('junk', 'acme.mail', longId), null)
+})
+
+test('cache: a line made by an older prompt reads as a miss (asked again once); a new put carries the version', async () => {
+  const storage = fakeAppStorage()
+  const c = createCache(storage, { clock: fakeClock() })
+  await c.put(entry('a'))
+  const k = cacheKey('acme.mail', 'a')
+  assert.equal(storage.map.get(k).v, PROMPT_VERSION)
+  assert.equal((await c.get('acme.mail', 'a')).line, 'line a')
+  const { v, ...old } = storage.map.get(k)
+  storage.map.set(k, old)
+  assert.equal(await c.get('acme.mail', 'a'), null)
+  storage.map.set(k, { ...old, v: PROMPT_VERSION - 1 })
+  assert.equal(await c.get('acme.mail', 'a'), null)
 })
 
 test('cache: "no line" is stored as line null', async () => {

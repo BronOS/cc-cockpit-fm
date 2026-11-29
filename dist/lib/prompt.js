@@ -162,6 +162,10 @@ function restoreNames(line, input) {
   return line.replace(token(alts), (m) => back.get(m))
 }
 
+// The version of what the model is asked (instructions, stamps, names): kept in every cache entry, so a line made
+// by an older prompt is asked again once. 1: FM 0.1.0 (no version stored). 2: local stamps with the weekday.
+const PROMPT_VERSION = 2
+
 // The one place the model's instructions live.
 const INSTRUCTIONS = [
   "You read one item from the reader's inbox: a mail thread, a chat thread or an issue, oldest message first.",
@@ -196,9 +200,16 @@ function textBudget(images, title, factor = 1) {
 }
 
 const pad = (n) => String(n).padStart(2, '0')
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+/**
+ * "Mon 30 Nov 2026, 14:05" in the Mac's own time zone, the weekday included: the model reads the sender's
+ * "tomorrow" and "Friday" against it. A UTC stamp put a mail sent at 23:30 local on the next day. Never today's date:
+ * a cached line would be right only on the day it was made.
+ */
 function stamp(ms) {
   const d = new Date(ms)
-  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`
+  return `${WEEKDAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}, ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
 /** One message as the model reads it: a header line (who, (you), when), then its text. `names`: see senderNames. */
@@ -253,7 +264,9 @@ function requestBody(input, factor = 1) {
   const names = senderNames(input)
   const sender = typeof input.from === 'string' && input.from ? names.get(input.from) || input.from : ''
   const from = sender ? `From: ${cutEnd(sender, 120)}\n` : ''
-  const body = Array.isArray(input.parts) && input.parts.length > 0 ? cutParts(input.parts, budget, names) : `${from}Preview: ${cutEnd(String(input.preview || ''), budget)}`
+  // Title + preview: the item's own time stands for the message's (FeedItem.time), stamped the same way.
+  const sent = Number.isFinite(input.time) && input.time > 0 ? `Sent: ${stamp(input.time)}\n` : ''
+  const body = Array.isArray(input.parts) && input.parts.length > 0 ? cutParts(input.parts, budget, names) : `${from}${sent}Preview: ${cutEnd(String(input.preview || ''), budget)}`
   const text = `Title: ${title}\n\n${body}`
   const content = images.length === 0 ? text : [{ type: 'text', text }, ...images.map((i) => ({ type: 'image_url', image_url: { url: `data:${i.mime};base64,${i.base64}` } }))]
   return {
@@ -335,4 +348,4 @@ function answerOf(status, body, restore) {
   return { kind: 'retry', code: status }
 }
 
-module.exports = { BUDGET_CHARS, IMAGE_CHARS, INSTRUCTIONS, SCHEMA, ERROR_TEXTS, LINE_MAX, textBudget, cutParts, renderPart, requestBody, lineOf, answerOf, senderNames, restoreNames, transliterate }
+module.exports = { BUDGET_CHARS, IMAGE_CHARS, INSTRUCTIONS, SCHEMA, ERROR_TEXTS, LINE_MAX, textBudget, cutParts, renderPart, requestBody, lineOf, answerOf, senderNames, restoreNames, transliterate, stamp, PROMPT_VERSION }

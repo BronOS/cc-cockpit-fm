@@ -52,6 +52,9 @@ Plain JavaScript, no build step. `npm test` runs the unit tests (node:test, no d
   second moves a content item to title + preview at once, and a preview request that times out twice is "no line"
   (`timeout`) for that rev, so one item never holds the queue; other items are worked while it waits. Paused is
   checked right before every request.
+- **Dates**: each message is stamped in the Mac's own time zone, with its weekday (`[Dana, Mon 30 Nov 2026,
+  14:05]`); an item without content gets `Sent:` with its own time the same way. The model is never given
+  today's date: a cached line would be right only on the day it was made.
 - **Sender names** in Cyrillic or Greek go to the model in Latin letters by a fixed table (Олег as Oleg, Дмитрий
   Орлов as Dmitrii Orlov, Νίκος as Nikos), and each such word in the line is put back as written, so a shortened
   name ("Dmitrii") comes back too. A word the item already holds in Latin (another sender called Oleg) is not put
@@ -65,7 +68,9 @@ Plain JavaScript, no build step. `npm test` runs the unit tests (node:test, no d
   minute). Pictures are checked at both ends (a truncated one is dropped alone).
 - **The cache** is app-wide (`ctx.appStorage`): a line per (source, id) with the rev it was made for, the newest
   5,000 kept. A second window uses it without asking the model, and windows claim an item before asking so two
-  windows do not ask for the same one; a lost race costs one duplicate request, never a wrong line.
+  windows do not ask for the same one; a lost race costs one duplicate request, never a wrong line. Each entry
+  keeps the version of the prompt that made it: a line from an older FM (0.1.0 stored none) is asked again once,
+  the first time its item is worked, and overwritten; nothing else changes.
 - **Paused** (the one setting, app-wide): no requests and no lines shown; unpausing shows the cached lines again.
 
 A first run over a few hundred items keeps the model busy for 10 to 15 minutes, once.

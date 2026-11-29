@@ -1,6 +1,9 @@
 'use strict'
 // The request body, the cut and the answer.
 
+// Messages are stamped in the Mac's own time zone: a fixed one here (UTC+3, no daylight saving), before any Date use.
+process.env.TZ = 'Europe/Moscow'
+
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const p = require('../dist/lib/prompt')
@@ -36,7 +39,20 @@ test('request: without content, title plus preview, and the item\'s sender when 
 
 test('request: the title is prepended to content and the reader\'s own messages are marked (you)', () => {
   const t = userText(p.requestBody({ title: 'Deploy', parts: [{ from: 'Dana', time: Date.UTC(2026, 10, 29, 9, 5), text: 'Confirm?' }, { self: true, text: 'Yes, Friday.' }] }))
-  assert.match(t, /^Title: Deploy\n\n\[Dana, 2026-11-29 09:05 UTC\]\nConfirm\?\n\n\[the reader \(you\)\]\nYes, Friday\.$/)
+  assert.match(t, /^Title: Deploy\n\n\[Dana, Sun 29 Nov 2026, 12:05\]\nConfirm\?\n\n\[the reader \(you\)\]\nYes, Friday\.$/)
+})
+
+test('dates: every message is stamped in local time with its weekday, so a late message is on its own local day', () => {
+  // 21:30 UTC on Sun 29 Nov is 00:30 on Mon 30 Nov here: the UTC stamp read as the day before.
+  const t = userText(p.requestBody({ title: 'Slides', parts: [{ from: 'Dana', time: Date.UTC(2026, 10, 29, 21, 30), text: 'By tomorrow?' }] }))
+  assert.match(t, /\n\[Dana, Mon 30 Nov 2026, 00:30\]\n/)
+  assert.equal(p.stamp(Date.UTC(2026, 0, 4, 6, 7)), 'Sun 4 Jan 2026, 09:07')
+})
+
+test('dates: an item with no content says when it was sent, the same way, when it has a time', () => {
+  const time = Date.UTC(2026, 10, 29, 9, 5)
+  assert.equal(userText(p.requestBody({ title: 'Deploy', from: 'Dana', time, preview: 'Confirm?' })), 'Title: Deploy\n\nFrom: Dana\nSent: Sun 29 Nov 2026, 12:05\nPreview: Confirm?')
+  assert.equal(userText(p.requestBody({ title: 'Deploy', time, preview: 'Confirm?' })), 'Title: Deploy\n\nSent: Sun 29 Nov 2026, 12:05\nPreview: Confirm?')
 })
 
 test('request: pictures reach the body as data URLs in image_url parts', () => {

@@ -327,7 +327,7 @@ function createEngine(deps) {
       // turning sharing off clears it; title + preview alone is 'preview'.
       let basis = 'preview'
       let fallback = q.fallback && it.hasContent
-      let input = { title: it.title, preview: it.preview, from: it.from }
+      let input = { title: it.title, preview: it.preview, from: it.from, time: it.time }
       if (it.hasContent && !q.fallback) {
         const got = await fetchContent(q, it)
         if (!live(q)) return

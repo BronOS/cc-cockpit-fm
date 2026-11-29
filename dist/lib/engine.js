@@ -21,7 +21,7 @@
 // Logs carry counts and states only: never item text, a line or a picture.
 
 const { contentOf } = require('./content')
-const { requestBody, answerOf, restoreNames } = require('./prompt')
+const { requestBody, answerOf, finishLine } = require('./prompt')
 const { keyOf, realClock, withTimeout, why } = require('./util')
 
 const RETRY_MS = Object.freeze([60000, 5 * 60000, 30 * 60000])
@@ -327,7 +327,7 @@ function createEngine(deps) {
       // turning sharing off clears it; title + preview alone is 'preview'.
       let basis = 'preview'
       let fallback = q.fallback && it.hasContent
-      let input = { title: it.title, preview: it.preview, from: it.from }
+      let input = { title: it.title, preview: it.preview, from: it.from, time: it.time }
       if (it.hasContent && !q.fallback) {
         const got = await fetchContent(q, it)
         if (!live(q)) return
@@ -336,11 +336,12 @@ function createEngine(deps) {
           // Nothing to read (an empty mail, only deleted messages): title + preview now, never retried. With
           // pictures it is still a content line (the model saw them); without, it is done for this rev like a
           // fallback (never redone while the source shares content).
-          input = { title: it.title, preview: it.preview, from: it.from, images: got.images }
+          // The item's time too: the guard counts "tomorrow" in the line from it.
+          input = { title: it.title, preview: it.preview, from: it.from, time: it.time, images: got.images }
           if (got.images.length > 0) basis = 'content'
           else fallback = true
         } else {
-          input = { title: it.title, parts: got.parts, images: got.images }
+          input = { title: it.title, parts: got.parts, images: got.images, time: it.time }
           basis = 'content'
         }
       }
@@ -457,7 +458,7 @@ function createEngine(deps) {
       q.socketFails = 0
       // The model read non-Latin sender names in Latin letters or as placeholders (lib/prompt.js): the real names go back in before
       // the line is cut.
-      const a = answerOf(res.status, res.json, (raw) => restoreNames(raw, input))
+      const a = answerOf(res.status, res.json, (raw) => finishLine(raw, input))
       if (a.kind === 'overflow') {
         if (factor === 1) {
           counters.overflowRetries++

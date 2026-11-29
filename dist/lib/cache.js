@@ -19,7 +19,7 @@
 //   rev's answer.
 
 const { hash, isObj, own, realClock, why } = require('./util')
-const { lineOf } = require('./prompt')
+const { lineOf, PROMPT_VERSION } = require('./prompt')
 
 const KEEP = 5000
 const PRUNE_ABOVE = 5500
@@ -33,6 +33,8 @@ const claimBase = (source, id, rev) => `cl:${hash(source, id, rev)}:`
 /** A stored value checked against the (source, id) it was read for, or null. */
 function entryOf(raw, source, id) {
   if (!isObj(raw) || own(raw, 'source') !== source || own(raw, 'id') !== id) return null
+  // Made by an older prompt (FM 0.1.0 stored no `v`): a miss, so it is asked again once and overwritten.
+  if (own(raw, 'v') !== PROMPT_VERSION) return null
   const rev = own(raw, 'rev')
   const line = own(raw, 'line')
   const basis = own(raw, 'basis')
@@ -76,7 +78,7 @@ function createCache(storage, opts = {}) {
    * entry whose rev the caller moved past meanwhile never lands over a newer one. Returns the value, or null.
    */
   async function put(e, still) {
-    const value = { source: e.source, id: e.id, rev: e.rev, line: e.line, labels: e.labels || [], basis: e.basis, at: clock.now() }
+    const value = { source: e.source, id: e.id, rev: e.rev, line: e.line, labels: e.labels || [], basis: e.basis, at: clock.now(), v: PROMPT_VERSION }
     if (e.fallback) value.fallback = true
     const had = count !== null ? await storage.get(cacheKey(e.source, e.id)).catch(() => undefined) : undefined
     if (still && !still()) return null

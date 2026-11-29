@@ -3,6 +3,7 @@
 // fake feeds, a scripted fake fm on a real unix socket and a fake clock.
 
 const test = require('node:test')
+const { PROMPT_VERSION } = require('../dist/lib/prompt')
 const assert = require('node:assert/strict')
 const { makeWindow, fakeFm, fakeSource, fakeAppStorage, fakeClock, item, until, turns, cleanup, lineAnswer, REAL } = require('./helpers')
 const { RETRY_MS, SOURCE_BACKOFF_MS, REQUEST_MS, CONTENT_GAP_MS } = require('../dist/lib/engine')
@@ -139,7 +140,7 @@ test('content: with the feature, content(id) is read and its parts sent; without
   await until(() => w.annotations().length === 2)
   assert.deepEqual(mail.contentCalls, ['a'])
   assert.deepEqual(chat.contentCalls, [])
-  assert.match(userText(w.fm.requests[0]), /^Title: Title a\n\n\[Dana, .*\]\nFull text of a$/)
+  assert.equal(userText(w.fm.requests[0]), 'Title: Title a\n\n[Dana]\nFull text of a')
   assert.equal(userText(w.fm.requests[1]), 'Title: Title b\n\nPreview: Preview of b')
   const cached = w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a'))
   assert.equal(cached.basis, 'content')
@@ -242,7 +243,7 @@ test('stale: an answer for an old rev never overwrites the newer rev another win
   await w.collect()
   await until(() => fm.requests.length === 1)
   // Another window saw r2 first and cached its line while this window's r1 request was out.
-  w.ctx.appStorage.map.set(cacheKey('acme.mail', 'a'), { source: 'acme.mail', id: 'a', rev: 'r2', line: 'new line', labels: [], basis: 'preview', at: 1 })
+  w.ctx.appStorage.map.set(cacheKey('acme.mail', 'a'), { source: 'acme.mail', id: 'a', rev: 'r2', line: 'new line', labels: [], basis: 'preview', at: 1, v: PROMPT_VERSION })
   w.set.emit('acme.mail', 'item', item('a', 'r2', 40))
   await turns(20)
   g.open()
@@ -380,6 +381,56 @@ test('timeouts: an item with nothing to read (already title + preview) gets two 
   w.dispose()
 })
 
+test('dates: a preview request carries no date (the item\'s time is only for the guard)', async () => {
+  const fm = fakeFm()
+  const w = makeWindow({ fm, sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
+  await w.collect()
+  await until(() => w.annotations().length === 1)
+  assert.equal(userText(fm.requests[0]), 'Title: Title a\n\nPreview: Preview of a')
+  w.dispose()
+})
+
+test('dates: a "tomorrow" in the model\'s line is shown and cached as the real date', async () => {
+  const fm = fakeFm()
+  fm.chat = () => lineAnswer('Dana needs the report by tomorrow.')
+  const time = Date.UTC(2026, 10, 30, 11, 5)
+  const mail = fakeSource('acme.mail', [item('a', 'r1', time)], { content: () => ({ rev: 'r1', parts: [{ from: 'Dana', time, text: 'Report by tomorrow?' }] }) })
+  const w = makeWindow({ fm, sources: [mail] })
+  await w.collect()
+  await until(() => w.annotations().length === 1)
+  const line = w.annotations()[0].line
+  assert.match(line, /^Dana needs the report by (Mon|Tue|Wed) (30 Nov|1 Dec)\.$/)
+  assert.doesNotMatch(line, /tomorrow/)
+  assert.equal(w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a')).line, line)
+  w.dispose()
+})
+
+test('dates: an item whose content is empty is asked from title + preview and still gets the real date', async () => {
+  const fm = fakeFm()
+  fm.chat = () => lineAnswer('Dana needs the report by tomorrow.')
+  const time = Date.UTC(2026, 10, 30, 11, 5)
+  const mail = fakeSource('acme.mail', [item('a', 'r1', time)], { content: () => ({ rev: 'r1', parts: [] }) })
+  const w = makeWindow({ fm, sources: [mail] })
+  await w.collect()
+  await until(() => w.annotations().length === 1)
+  assert.match(userText(fm.requests[0]), /\nPreview: /)
+  assert.doesNotMatch(w.annotations()[0].line, /tomorrow/)
+  assert.doesNotMatch(w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a')).line, /tomorrow/)
+  w.dispose()
+})
+
+test('cache: a line an older prompt made is asked again once, then served from the cache', async () => {
+  const fm = fakeFm()
+  const w = makeWindow({ fm, sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
+  w.ctx.appStorage.map.set(cacheKey('acme.mail', 'a'), { source: 'acme.mail', id: 'a', rev: 'r1', line: 'Dana needs it by tomorrow.', labels: [], basis: 'preview', at: 1 })
+  await w.collect()
+  await until(() => w.annotations().length === 1)
+  assert.equal(fm.requests.length, 1)
+  assert.notEqual(w.annotations()[0].line, 'Dana needs it by tomorrow.')
+  assert.ok(w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a')).v >= 2)
+  w.dispose()
+})
+
 test('unload: when the host has already dropped FM\'s declarations, a refused providers() changes nothing and nothing is emitted', async () => {
   const w = makeWindow({ sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
   await w.collect()
@@ -425,7 +476,7 @@ test('lines: invisible and direction characters are taken out of a line before i
   fm.chat = () => lineAnswer(odd)
   const appStorage = fakeAppStorage()
   // A line cached by an older FM, still carrying them.
-  appStorage.map.set(cacheKey('acme.mail', 'b'), { source: 'acme.mail', id: 'b', rev: 'r1', line: odd, labels: [], basis: 'preview', at: 1 })
+  appStorage.map.set(cacheKey('acme.mail', 'b'), { source: 'acme.mail', id: 'b', rev: 'r1', line: odd, labels: [], basis: 'preview', at: 1, v: PROMPT_VERSION })
   const w = makeWindow({ fm, appStorage, sources: [fakeSource('acme.mail', [item('a', 'r1', 30), item('b', 'r1', 20)], { features: [] })] })
   await w.collect()
   await until(() => w.annotations().length === 2)

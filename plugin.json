@@ -1,7 +1,7 @@
 {
   "id": "bronos.fm",
   "name": "FM",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "api": 1,
   "main": "dist/host.js",
   "description": "Apple's on-device model (macOS 27 Foundation Models) writes the one line Inbox shows for each item, from its full content when the source shares it. Local and free; nothing leaves the Mac.",

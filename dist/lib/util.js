@@ -11,6 +11,9 @@ const own = (o, k) => (Object.hasOwn(o, k) ? o[k] : undefined)
 /** An error (or anything thrown) as one short line for a log: cut to 300 characters. */
 const why = (e) => String((e && e.message) || e || 'failed').slice(0, 300)
 
+/** What a failed call of another plugin's logs: a fixed word, never its message (it can carry mail text). */
+const failure = (e) => (e && e.timeout ? 'timed out' : 'failed')
+
 /** The real clock; tests pass their own with the same three members. */
 const realClock = { now: () => Date.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (t) => clearTimeout(t) }
 
@@ -42,4 +45,4 @@ const hash = (...parts) => crypto.createHash('sha256').update(parts.join('\u0000
 // reorder what a row shows (a line could look like another), so they never go into text FM emits.
 const INVISIBLE = /[\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g
 
-module.exports = { INVISIBLE, isObj, own, why, realClock, withTimeout, keyOf, hash }
+module.exports = { INVISIBLE, failure, isObj, own, why, realClock, withTimeout, keyOf, hash }

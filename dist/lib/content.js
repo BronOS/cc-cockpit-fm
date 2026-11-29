@@ -14,7 +14,7 @@
 //   not a failure: `ok` with no parts, and the line is made from title + preview at once, pictures included.
 //   Only `null` means "not now" and is retried.
 
-const { isObj, own } = require('./util')
+const { INVISIBLE, isObj, own } = require('./util')
 
 const CONTENT_CAPS = Object.freeze({ text: 50000, part: 10000, from: 120, parts: 200, images: 4, imageBytes: 700 * 1024 })
 const MIMES = Object.freeze(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
@@ -63,7 +63,7 @@ function nameOf(v, max) {
 /** A rev the way Inbox's feed check reads it (`line(v, CAPS.rev)` in feed.js), so it compares with the queued one. */
 function revOf(v) {
   if (typeof v !== 'string') return null
-  const one = v.replace(/[\s\x00-\x1f\x7f-\x9f]+/g, ' ').trim()
+  const one = v.replace(INVISIBLE, '').replace(/[\s\x00-\x1f\x7f-\x9f]+/g, ' ').trim()
   if (!one) return null
   return one.length > 100 ? `${one.slice(0, 99)}…` : one
 }

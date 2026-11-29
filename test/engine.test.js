@@ -546,6 +546,38 @@ test('share setting: content lines are cleared when the source stops sharing and
   w.dispose()
 })
 
+test('logs: no text from outside FM: a source that throws, the /health reason, a chat error body', async () => {
+  const MARK = 'OUTSIDE-TEXT-9'
+  const thrower = () => async () => {
+    throw new Error(`${MARK} in a message`)
+  }
+  const a = fakeSource('a.describe', [item('a', 'r1', 30)])
+  a.handle.describe = thrower()
+  const b = fakeSource('b.snapshot')
+  b.handle.snapshot = thrower()
+  const c = fakeSource('c.features', [item('c', 'r1', 20)])
+  let n = 0
+  const cFeatures = c.handle.features
+  c.handle.features = async () => (n++ === 0 ? cFeatures() : thrower()())
+  const d = fakeSource('d.content', [item('d', 'r1', 10)], { content: () => Promise.reject(new Error(MARK)) })
+  const fm = fakeFm()
+  let healthy = false
+  fm.health = () => (healthy ? REAL.health : { status: 200, json: { models: [{ name: 'system', available: false, reason: MARK }] } })
+  fm.chat = () => ({ status: 500, json: { error: { message: MARK } } })
+  const w = makeWindow({ fm, sources: [a, b, c, d] })
+  await w.annotate.snapshot()
+  await until(() => w.fmw.serve.status().state === 'notReady')
+  healthy = true
+  await w.waitReady()
+  w.set.emit('c.features', 'sync', { items: c.items, state: 'ok' })
+  await until(() => fm.requests.length >= 1, 'a request')
+  await w.clock.advance(RETRY_MS[0] + CONTENT_GAP_MS)
+  await turns(50)
+  assert.ok(w.ctx.lines.length >= 4, w.ctx.lines.join(' | '))
+  assert.doesNotMatch([...w.ctx.lines, JSON.stringify(w.fmw.sources.list())].join('\n'), /OUTSIDE-TEXT/)
+  w.dispose()
+})
+
 test('logs: counts and states only, never item text or a line', async () => {
   const secret = 'Quarterly numbers SECRET-42'
   const mail = fakeSource('acme.mail', [item('a', 'r1', 30, { title: secret, preview: secret })], { content: () => ({ rev: 'r1', parts: [{ text: secret }] }) })

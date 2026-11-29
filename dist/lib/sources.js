@@ -3,7 +3,12 @@
 // feeds Inbox does and must check them the same way. Keep the two in step when the feed contract changes.
 // FM's changes: a non-ok `sync` adds and updates but drops nothing (a signed-out or failing source's list is
 // not news that items went), and `features()` is asked again after every `sync` (a source emits `sync` when its
-// "Let other plugins read full items" setting changes, and nothing else announces a change of `features()`).
+// "Let other plugins read full items" setting changes, and nothing else announces a change of `features()`);
+// `features()` answers are numbered and one that a later call superseded is dropped (an old "content" landing
+// after a newer "none" would bring a content line back). Hardened like Inbox's: a failure of another plugin is
+// logged as a fixed word, never its message (it can carry mail text); events are checked before they are
+// buffered and only the newest `sync` is held; a buffer overflow asks the snapshot again once at once, then
+// only after a minute.
 // The source store (design-v2 "How it rides on the services mechanism"): one record per `inbox-feed`
 // provider, kept in line with the provider set and the `item` / `gone` / `sync` events they emit.
 //
@@ -25,13 +30,16 @@
 // Nothing here throws on a hostile provider: a bad answer is a state on that source.
 
 const { CAPS, describeOf, featuresOf, itemOf, goneOf, syncOf } = require('./feed')
-const { why, withTimeout } = require('./util')
+const { failure, realClock, withTimeout } = require('./util')
 
 const CALL_MS = 10000
 // Events buffered for one source while its snapshot is pending. A provider that emits past this
 // before answering its snapshot gets its buffer dropped and a second snapshot (bounded memory; the
 // second snapshot is newer than every dropped event, so nothing is lost).
 const MAX_BUFFER = 2000
+// After an overflow the snapshot is asked again at once; a second overflow in a row waits this long (a source
+// that floods every snapshot would otherwise be asked in a tight loop).
+const SNAPSHOT_AGAIN_MS = 60000
 const EVENTS = ['item', 'gone', 'sync']
 
 /**
@@ -44,7 +52,7 @@ function createSources(set, opts = {}) {
   const onChange = opts.onChange || (() => {})
   const callMs = opts.callMs ?? CALL_MS
   // FM: the deadlines run on the injected clock, the real one by default.
-  const clock = opts.clock
+  const clock = opts.clock || realClock
   const wt = (p, ms, what) => withTimeout(p, ms, what, clock)
   /** pluginId -> record (see `newRecord`) */
   const sources = new Map()
@@ -56,7 +64,7 @@ function createSources(set, opts = {}) {
     try {
       onChange(pluginId)
     } catch (e) {
-      log.warn(`sources: change callback: ${why(e)}`)
+      log.warn(`sources: change callback failed (${(e && e.name) || 'Error'})`)
     }
   }
 
@@ -77,10 +85,15 @@ function createSources(set, opts = {}) {
       loaded: false,
       refused: 0,
       overCap: 0,
-      /** null when no snapshot is pending, else the events that came meanwhile */
+      /** null when no snapshot is pending, else the checked events that came meanwhile: `{ event, rec }` */
       buffer: null,
       overflow: false,
+      /** overflows in a row, and the timer of the snapshot asked again after one */
+      overflows: 0,
+      again: null,
       pending: null,
+      /** the number of the latest `features()` call: an answer to an older one is dropped */
+      featuresSeq: 0,
     }
   }
 
@@ -89,6 +102,7 @@ function createSources(set, opts = {}) {
   /** describe + features once per instance; a failure keeps the fallback and is asked again next snapshot. */
   function describeRecord(r) {
     if (r.described || r.describing) return r.describing || Promise.resolve()
+    const seq = ++r.featuresSeq
     r.describing = Promise.all([
       wt(r.handle.describe(), callMs, `${r.pluginId} describe`),
       wt(r.handle.features(), callMs, `${r.pluginId} features`).catch(() => []),
@@ -97,13 +111,13 @@ function createSources(set, opts = {}) {
         r.describing = null
         if (!live(r)) return
         r.desc = describeOf(d, r.pluginId)
-        r.features = featuresOf(f)
+        if (seq === r.featuresSeq) r.features = featuresOf(f)
         r.described = true
         changed(r.pluginId)
       },
       (e) => {
         r.describing = null
-        if (live(r)) log.warn(`source ${r.pluginId} describe: ${why(e)}`)
+        if (live(r)) log.warn(`source ${r.pluginId} describe: ${failure(e)}`)
       }
     )
     return r.describing
@@ -114,11 +128,12 @@ function createSources(set, opts = {}) {
    * the set it had (a stale read costs one null from `content`).
    */
   function refreshFeatures(r) {
+    const seq = ++r.featuresSeq
     Promise.resolve()
       .then(() => wt(r.handle.features(), callMs, `${r.pluginId} features`))
       .then(
         (f) => {
-          if (!live(r)) return
+          if (!live(r) || seq !== r.featuresSeq) return
           const next = featuresOf(f)
           const same = next.size === r.features.size && [...next].every((x) => r.features.has(x))
           if (same) return
@@ -126,7 +141,7 @@ function createSources(set, opts = {}) {
           changed(r.pluginId)
         },
         (e) => {
-          if (live(r)) log.warn(`source ${r.pluginId} features: ${why(e)}`)
+          if (live(r) && seq === r.featuresSeq) log.warn(`source ${r.pluginId} features: ${failure(e)}`)
         }
       )
   }
@@ -159,21 +174,26 @@ function createSources(set, opts = {}) {
     r.error = null
   }
 
-  /** One event's raw data applied to the record (the record has no snapshot pending). */
-  function applyEvent(r, event, data) {
+  /** One event's raw data checked (feed.js): what is buffered or applied, never the raw payload. */
+  function checkEvent(event, data) {
+    if (event === 'item') return itemOf(data)
+    if (event === 'gone') return goneOf(data)
+    return syncOf(data)
+  }
+
+  /** One checked event applied to the record (the record has no snapshot pending). */
+  function applyEvent(r, event, rec) {
     if (event === 'item') {
-      const { item, refused } = itemOf(data)
-      r.refused += refused
-      if (!item) return
-      r.items.set(item.id, { ...item, source: r.pluginId })
+      r.refused += rec.refused
+      if (!rec.item) return
+      r.items.set(rec.item.id, { ...rec.item, source: r.pluginId })
       capItems(r)
     } else if (event === 'gone') {
-      const g = goneOf(data)
       // Ids past the 500 of one event are not applied: refused, like any part of an event Inbox cannot use.
-      r.refused += g.refused + g.overCap
-      for (const id of g.ids) r.items.delete(id)
+      r.refused += rec.refused + rec.overCap
+      for (const id of rec.ids) r.items.delete(id)
     } else if (event === 'sync') {
-      applySync(r, syncOf(data))
+      applySync(r, rec)
       refreshFeatures(r)
     }
   }
@@ -186,6 +206,10 @@ function createSources(set, opts = {}) {
     const r = sources.get(pluginId)
     if (!r || disposed) return Promise.resolve()
     if (r.pending) return r.pending
+    if (r.again !== null) {
+      clock.clearTimeout(r.again)
+      r.again = null
+    }
     r.buffer = []
     r.overflow = false
     const describing = describeRecord(r)
@@ -202,16 +226,26 @@ function createSources(set, opts = {}) {
       if (!live(r)) return
       if (answer) applySync(r, answer)
       else {
-        r.error = `${r.desc.label}: ${why(failed)}`
-        log.warn(`source ${pluginId} snapshot: ${why(failed)}`)
+        r.error = `${r.desc.label}: the snapshot ${failure(failed)}`
+        log.warn(`source ${pluginId} snapshot: ${failure(failed)}`)
       }
       const buffered = r.buffer
       const again = r.overflow
       r.buffer = null
       r.pending = null
-      for (const [event, data] of buffered) applyEvent(r, event, data)
+      for (const { event, rec } of buffered) applyEvent(r, event, rec)
       changed(pluginId)
-      if (again) await snapshot(pluginId)
+      if (!again) {
+        r.overflows = 0
+        return
+      }
+      // Asked again at once the first time; a source that overflows every snapshot waits a minute between them.
+      if (r.overflows++ === 0) return void (await snapshot(pluginId))
+      log.warn(`source ${pluginId}: events overflowed ${r.overflows} snapshots in a row; asking again in a minute`)
+      r.again = clock.setTimeout(() => {
+        r.again = null
+        if (live(r)) void snapshot(pluginId)
+      }, SNAPSHOT_AGAIN_MS)
     })()
     return r.pending
   }
@@ -226,16 +260,22 @@ function createSources(set, opts = {}) {
       if (!p) return
       r = join(p)
     }
+    // Checked first: the buffer holds what feed.js kept (cut and capped), never a raw payload.
+    const rec = checkEvent(event, data)
     if (r.buffer) {
+      if (event === 'sync') {
+        // Only the newest sync is held: an ok one is the whole list, so nothing before it matters; a non-ok one
+        // replaces any older sync held.
+        r.buffer = rec.state === 'ok' ? [] : r.buffer.filter((b) => b.event !== 'sync')
+      }
       if (r.buffer.length >= MAX_BUFFER) {
         r.buffer = []
         r.overflow = true
       }
-      // `data` is the registry's own structured clone, so holding it is safe.
-      r.buffer.push([event, data])
+      r.buffer.push({ event, rec })
       return
     }
-    applyEvent(r, event, data)
+    applyEvent(r, event, rec)
     changed(pluginId)
   }
 
@@ -244,7 +284,7 @@ function createSources(set, opts = {}) {
       const list = set.providers()
       return Array.isArray(list) ? list.filter((p) => p && typeof p.pluginId === 'string') : []
     } catch (e) {
-      log.warn(`sources: providers: ${why(e)}`)
+      log.warn(`sources: providers() failed (${(e && e.name) || 'Error'})`)
       return []
     }
   }
@@ -264,6 +304,8 @@ function createSources(set, opts = {}) {
     for (const id of [...sources.keys()]) {
       if (ids.has(id)) continue
       // A leaving provider takes its items with it; a late answer to its snapshot is dropped (`live`).
+      const gone = sources.get(id)
+      if (gone.again !== null) clock.clearTimeout(gone.again)
       sources.delete(id)
       changed(id)
     }
@@ -301,7 +343,7 @@ function createSources(set, opts = {}) {
     start() {
       if (disposers.length || disposed) return sync()
       for (const event of EVENTS) disposers.push(set.on(event, (data, pluginId) => onEvent(event, data, pluginId)))
-      disposers.push(set.onChange(() => void sync().catch((e) => log.warn(`sources: sync: ${why(e)}`))))
+      disposers.push(set.onChange(() => void sync().catch((e) => log.warn(`sources: sync failed (${(e && e.name) || 'Error'})`))))
       return sync()
     },
     sync,
@@ -310,8 +352,14 @@ function createSources(set, opts = {}) {
     handle: (pluginId) => (sources.has(pluginId) ? sources.get(pluginId).handle : null),
     get: (pluginId) => (sources.has(pluginId) ? view(sources.get(pluginId)) : null),
     list: () => [...sources.values()].map(view),
+    /** The checked events held behind a pending snapshot (`{ event, rec }`, copies), or null: for tests. */
+    buffered: (pluginId) => {
+      const r = sources.get(pluginId)
+      return r && r.buffer ? structuredClone(r.buffer) : null
+    },
     dispose() {
       disposed = true
+      for (const r of sources.values()) if (r.again !== null) clock.clearTimeout(r.again)
       for (const d of disposers.splice(0)) {
         try {
           if (typeof d === 'function') d()
@@ -322,4 +370,4 @@ function createSources(set, opts = {}) {
   }
 }
 
-module.exports = { createSources, MAX_BUFFER }
+module.exports = { createSources, MAX_BUFFER, SNAPSHOT_AGAIN_MS }

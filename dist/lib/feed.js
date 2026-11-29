@@ -1,6 +1,8 @@
 'use strict'
 // Copied from bronos.inbox dist/lib/feed.js (cc-cockpit-inbox master 0d76c40, MIT, same author): FM hears the same
 // feeds Inbox does and must check them the same way. Keep the two in step when the feed contract changes.
+// FM's changes: zero-width and direction characters are taken out of every string kept (they are invisible and can
+// reorder what a row shows), and the labels and actions of an item are looked at in bounded numbers.
 // What the providers answer, checked and capped (design-v2 "The feed contract" and "The item").
 // Every provider is another plugin, so its answers are untrusted input: a value of the
 // wrong type is dropped (or the whole answer turns into a source error), strings are cut, arrays
@@ -11,11 +13,11 @@ const CAPS = { perSource: 1000, gone: 500, id: 200, rev: 100, preview: 1000, nam
 const COLORS = new Set(['green', 'red', 'blue', 'amber', 'violet', 'grey'])
 const KINDS = new Set(['chat', 'mail', 'issues', 'other'])
 const STATES = new Set(['ok', 'signedOut', 'error'])
-const { isObj } = require('./util')
+const { INVISIBLE, isObj } = require('./util')
 /** A one-line string cut to `max` (control characters and newlines become spaces), or null. */
 function text(v, max) {
   if (typeof v !== 'string') return null
-  const one = v.replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').trim()
+  const one = v.replace(INVISIBLE, '').replace(/[\u0000-\u001f\u007f\u2028\u2029]+/g, ' ').trim()
   return one.length > max ? `${one.slice(0, max - 1)}…` : one
 }
 /** An own property only (a hostile answer can't reach `__proto__` or a getter on the prototype). */
@@ -55,7 +57,7 @@ function idText(v, max) {
 /** A one-line string with whitespace runs collapsed to one space, cut to `max`, or null when empty or not a string. */
 function line(v, max) {
   if (typeof v !== 'string') return null
-  const one = v.replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, ' ').trim()
+  const one = v.replace(INVISIBLE, '').replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, ' ').trim()
   if (!one) return null
   return one.length > max ? `${one.slice(0, max - 1)}…` : one
 }
@@ -64,7 +66,8 @@ function actionsOf(raw) {
   if (!Array.isArray(raw)) return []
   const seen = new Set()
   const out = []
-  for (const a of raw) {
+  // Looked at in bounded numbers: a hostile list of a million junk entries costs as much as a short one.
+  for (const a of raw.slice(0, CAPS.actions * 4)) {
     if (out.length >= CAPS.actions) break
     if (!isObj(a)) continue
     const id = own(a, 'id')
@@ -80,7 +83,7 @@ function labelsOf(raw) {
   if (!Array.isArray(raw)) return []
   const seen = new Set()
   const out = []
-  for (const l of raw) {
+  for (const l of raw.slice(0, CAPS.labels * 4)) {
     if (out.length >= CAPS.labels) break
     const t = line(l, CAPS.labelLen)
     // Compared case-insensitively: "Alert" and "alert" are one label (the first spelling is kept).

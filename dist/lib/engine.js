@@ -257,7 +257,8 @@ function createEngine(deps) {
       else await work(entry)
     } catch (e) {
       noteError('internal')
-      log.warn(`work: ${why(e)}`)
+      // The name only: an error met while working an item could carry a piece of it.
+      log.warn(`work: internal error (${(e && e.name) || 'Error'})`)
       entry.notBefore = clock.now() + RETRY_MS[0]
     } finally {
       busy = false

@@ -251,6 +251,9 @@ test('restart: a retiring child is never ready again (its late health answer is 
   await turns(50)
   assert.notEqual(w.fmw.serve.status().state, 'ready', 'the retiring child answered, but must not be used')
   fm.children[0].exit(null)
+  await turns(20)
+  // The killed child's exit keeps the reason it was killed for until the next spawn (a plain crash says "restarting").
+  assert.equal(w.fmw.serve.status().reason, 'restarting: a request timed out')
   await w.clock.advance(T.restartMin)
   await until(() => w.fmw.serve.ready(), 'the new child ready')
   assert.equal(w.processes.spawned.length, 2)

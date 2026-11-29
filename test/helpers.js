@@ -90,7 +90,8 @@ const lineAnswer = (line, needsReply = false) => ({
   status: 200,
   json: { object: 'chat.completion', model: 'system', choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', refusal: null, content: JSON.stringify({ needsReply, line }) } }], usage: { prompt_tokens: 77, completion_tokens: 37, total_tokens: 114 } },
 })
-// The real bodies, as fm serve answered them on macOS 27.2.1 (2026-11-29).
+// The bodies fm serve answered on macOS 27.2.1 (2026-11-29): overflow, badModel and health measured by dev-rosa;
+// guardrail's message is the text spec review A5 recorded (not captured again here), in the same envelope.
 const REAL = {
   overflow: { status: 500, json: { error: { type: 'server_error', code: '500', message: "The session's transcript exceeded the model's context size." } } },
   guardrail: { status: 500, json: { error: { type: 'server_error', code: '500', message: "The model's safety guardrails were triggered." } } },
@@ -101,7 +102,8 @@ const REAL = {
 /**
  * A scripted fm. `fm.health()` and `fm.chat(body, n)` answer `{ status, json }` or `{ hang: true }`; `fm.requests`
  * records every chat body; `fm.inflight` / `fm.maxInflight` count concurrent chats; `fm.listen = false` makes a
- * child that never creates its socket; `fm.exitAtStart = code` one that exits at once.
+ * child that never creates its socket; `fm.exitAtStart = code` one that exits at once; `fm.licensePrompt` one that
+ * waits at the license prompt until its stdin is ended, then exits 69.
  */
 function fakeFm() {
   const fm = {
@@ -112,6 +114,7 @@ function fakeFm() {
     maxInflight: 0,
     listen: true,
     exitAtStart: undefined,
+    licensePrompt: false,
     noFm: false,
     children: [],
   }
@@ -148,7 +151,7 @@ function fakeFm() {
       sockets.add(s)
       s.on('close', () => sockets.delete(s))
     })
-    if (fm.listen) server.listen(socket)
+    if (fm.listen && !fm.licensePrompt) server.listen(socket)
     const exit = (e) => {
       if (exited) return
       exited = true
@@ -160,7 +163,10 @@ function fakeFm() {
       pid: ++pid,
       socket,
       write() {},
-      end() {},
+      // An fm whose license is not agreed asks on stdin and waits; at EOF it disagrees and exits 69 (man fm).
+      end: () => {
+        if (fm.licensePrompt) setImmediate(() => child.exit(69))
+      },
       onData: () => () => {},
       onStderr: () => () => {},
       onExit(l) {

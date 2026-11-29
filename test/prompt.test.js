@@ -126,6 +126,10 @@ test('answer: refusal, content filter, empty, unparseable and junk are "no line"
 
 test('content: a hostile answer is cut or refused (wrong rev, oversize text, 9 pictures, bad mime and magic)', () => {
   assert.deepEqual(contentOf({ rev: 'r2', parts: [{ text: 'x' }] }, 'r1'), { ok: false, why: 'rev' })
+  // The rev compares as the feed check read it: whitespace folded, cut at 100.
+  const longRev = `r ${'9'.repeat(200)}`
+  const queued = `r ${'9'.repeat(97)}…`
+  assert.equal(contentOf({ rev: `  ${longRev}\n`, parts: [{ text: 'x' }] }, queued).ok, true)
   assert.deepEqual(contentOf(null, 'r1'), { ok: false, why: 'null' })
   assert.deepEqual(contentOf('junk', 'r1'), { ok: false, why: 'shape' })
   assert.deepEqual(contentOf({ rev: 'r1', parts: 'x' }, 'r1'), { ok: false, why: 'shape' })

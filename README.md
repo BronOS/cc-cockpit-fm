@@ -39,7 +39,7 @@ Plain JavaScript, no build step. `npm test` runs the unit tests (node:test, no d
 - **The answer**: the line cut to 200 characters and one line; `needsReply: true` adds the label `needs-reply`
   (usable in Inbox rules). A guardrail, a refusal, an empty or unreadable answer is "no line" for that rev and never
   asked again. Other errors are retried at 1, 5 and 30 minutes; content that keeps failing falls back to title and
-  preview.
+  preview. `content` calls to one source are spaced 2 s apart (the sources allow 30 a minute).
 - **The cache** is app-wide (`ctx.appStorage`): a line per (source, id) with the rev it was made for, the newest
   5,000 kept. A second window uses it without asking the model, and windows claim an item before asking so two
   windows do not ask for the same one; a lost race costs one duplicate request, never a wrong line.

@@ -10,7 +10,7 @@
 //   socket that is not there 10 s after the spawn gets the child killed and restarted with the backoff.
 // - Ready = a connect and `GET /health` with the `system` model `available`: every 2 s for 30 s after a spawn,
 //   then every 5 minutes. Until then FM asks nothing; the reason stays for `ccc fm status`.
-// - Exit 69 is fm's "license not agreed" (man fm): no restart loop, the same 5-minute check as "no fm". Any other
+// - Exit 69 is fm's "license not agreed" (man fm: it asks on stdin, which is closed at once, so it exits): no restart loop, the same 5-minute check as "no fm". Any other
 //   exit restarts it after 2 s, doubling to 5 minutes; a child that was up 10 minutes starts the backoff again.
 // - Folders of hosts that are gone (a SIGKILLed window leaves its socket behind) are swept at start.
 
@@ -143,6 +143,11 @@ function createServe(opts) {
     Object.assign(s, { child, dir, socket, spawnedAt: clock.now(), connected: false })
     set('starting')
     child.onExit((exit) => onExit(child, dir, exit))
+    // stdin closed at once: fm serve does not read it (it served with stdin at /dev/null), but an fm whose
+    // license is not agreed asks on stdin and would wait there for ever; at EOF it disagrees and exits 69.
+    try {
+      child.end()
+    } catch {}
     // Output is not read: fm serve's lines can carry nothing FM needs, and nothing it logs may reach our log.
     check()
   }

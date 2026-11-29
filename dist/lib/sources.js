@@ -37,12 +37,15 @@ const EVENTS = ['item', 'gone', 'sync']
 /**
  * The store over `set` (`ctx.services.useAll('inbox-feed')`). `opts`: `log` ({ warn }), `onChange(pluginId)`
  * (after any change to a source: an event applied, a snapshot or describe answered, a source left), `callMs`
- * (per-call limit, default 10 s). Call `start()` once; `dispose()` unsubscribes.
+ * (per-call limit, default 10 s), `clock` (FM: the injected clock). Call `start()` once; `dispose()` unsubscribes.
  */
 function createSources(set, opts = {}) {
   const log = opts.log || { warn() {} }
   const onChange = opts.onChange || (() => {})
   const callMs = opts.callMs ?? CALL_MS
+  // FM: the deadlines run on the injected clock (spec review A13), the real one by default.
+  const clock = opts.clock
+  const wt = (p, ms, what) => withTimeout(p, ms, what, clock)
   /** pluginId -> record (see `newRecord`) */
   const sources = new Map()
   const disposers = []
@@ -87,8 +90,8 @@ function createSources(set, opts = {}) {
   function describeRecord(r) {
     if (r.described || r.describing) return r.describing || Promise.resolve()
     r.describing = Promise.all([
-      withTimeout(r.handle.describe(), callMs, `${r.pluginId} describe`),
-      withTimeout(r.handle.features(), callMs, `${r.pluginId} features`).catch(() => []),
+      wt(r.handle.describe(), callMs, `${r.pluginId} describe`),
+      wt(r.handle.features(), callMs, `${r.pluginId} features`).catch(() => []),
     ]).then(
       ([d, f]) => {
         r.describing = null
@@ -112,7 +115,7 @@ function createSources(set, opts = {}) {
    */
   function refreshFeatures(r) {
     Promise.resolve()
-      .then(() => withTimeout(r.handle.features(), callMs, `${r.pluginId} features`))
+      .then(() => wt(r.handle.features(), callMs, `${r.pluginId} features`))
       .then(
         (f) => {
           if (!live(r)) return
@@ -190,7 +193,7 @@ function createSources(set, opts = {}) {
       let answer
       let failed = null
       try {
-        answer = syncOf(await withTimeout(r.handle.snapshot(), callMs, `${pluginId} snapshot`))
+        answer = syncOf(await wt(r.handle.snapshot(), callMs, `${pluginId} snapshot`))
       } catch (e) {
         failed = e
       }

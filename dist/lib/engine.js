@@ -30,6 +30,11 @@ const REQUEST_MS = 60000
 const SOURCE_NULLS = 3
 const SOURCE_BACKOFF_MS = 5 * 60000
 const LOSER_WAIT_MS = 15000
+// A source answers at most 30 `content` calls a minute and answers null past that, with no queue (A2); the
+// model takes about 1 s an item, so without spacing a first run would hit the limit, take 3 nulls and back the
+// source off 5 minutes every 30 items. One call per source every 2 s keeps under it; other sources' items and
+// preview items run meanwhile.
+const CONTENT_GAP_MS = 2000
 const MAX_ANNOTATIONS = 5000
 const CLEARED_MAX = 500
 
@@ -210,7 +215,9 @@ function createEngine(deps) {
       }
       if (best && !best.looked) continue
       const src = sourceState.get(q.source)
-      const due = Math.max(q.notBefore, src && !q.fallback ? src.notBefore : 0)
+      const it = items.get(keyOf(q.source, q.id))
+      const usesContent = !!it && it.hasContent && !q.fallback
+      const due = Math.max(q.notBefore, src && usesContent ? Math.max(src.notBefore, src.nextContentAt) : 0)
       if (due > now) {
         soonest = Math.min(soonest, due)
         continue
@@ -334,6 +341,9 @@ function createEngine(deps) {
   async function fetchContent(q) {
     const handle = sources() ? sources().handle(q.source) : null
     let answer = null
+    const st = sourceState.get(q.source) || { nulls: 0, notBefore: 0, nextContentAt: 0 }
+    sourceState.set(q.source, st)
+    st.nextContentAt = clock.now() + CONTENT_GAP_MS
     if (handle) {
       try {
         answer = await withTimeout(handle.content(q.id), CONTENT_MS, `${q.source} content`, clock)
@@ -343,8 +353,6 @@ function createEngine(deps) {
       }
     }
     const c = contentOf(answer, q.rev)
-    const st = sourceState.get(q.source) || { nulls: 0, notBefore: 0 }
-    sourceState.set(q.source, st)
     if (c.ok) {
       st.nulls = 0
       return c
@@ -422,4 +430,4 @@ function createEngine(deps) {
   }
 }
 
-module.exports = { createEngine, fits, RETRY_MS, CONTENT_MS, REQUEST_MS, SOURCE_NULLS, SOURCE_BACKOFF_MS, LOSER_WAIT_MS }
+module.exports = { createEngine, fits, RETRY_MS, CONTENT_MS, REQUEST_MS, SOURCE_NULLS, SOURCE_BACKOFF_MS, LOSER_WAIT_MS, CONTENT_GAP_MS }

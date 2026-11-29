@@ -52,7 +52,7 @@ function start(ctx, opts = {}) {
     log.warn(`useAll(${FEED}): ${why(e)}`)
   }
   if (set) {
-    sources = createSources(set, { log, onChange: (pluginId) => engine.reconcile(pluginId) })
+    sources = createSources(set, { log, clock, onChange: (pluginId) => engine.reconcile(pluginId) })
     void sources.start().catch((e) => log.warn(`feeds: ${why(e)}`))
   }
 

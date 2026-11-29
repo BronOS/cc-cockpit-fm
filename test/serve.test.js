@@ -73,6 +73,17 @@ test('child: exit 69 is "license not agreed", checked again after 5 minutes, no 
   w.dispose()
 })
 
+test('child: an fm waiting at its license prompt gets stdin closed and exits 69 (no 10 s kill loop)', async () => {
+  const fm = fakeFm()
+  fm.licensePrompt = true
+  const w = makeWindow({ fm })
+  await w.annotate.snapshot()
+  await until(() => w.fmw.serve.status().state === 'license', 'license state')
+  assert.equal(fm.children[0].exited, true)
+  assert.equal(w.fmw.serve.status().restarts, 0)
+  w.dispose()
+})
+
 test('child: no fm on the PATH idles, checked again every 5 minutes', async () => {
   const fm = fakeFm()
   fm.noFm = true

@@ -39,6 +39,14 @@ function nameOf(v, max) {
   return one.length > max ? one.slice(0, max) : one
 }
 
+/** A rev the way Inbox's feed check reads it (`line(v, CAPS.rev)` in feed.js), so it compares with the queued one. */
+function revOf(v) {
+  if (typeof v !== 'string') return null
+  const one = v.replace(/[\s\x00-\x1f\x7f-\x9f]+/g, ' ').trim()
+  if (!one) return null
+  return one.length > 100 ? `${one.slice(0, 99)}…` : one
+}
+
 const posTime = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined)
 
 function partOf(raw) {
@@ -86,7 +94,7 @@ function imageOf(raw) {
 function contentOf(raw, rev) {
   if (raw === null || raw === undefined) return { ok: false, why: 'null' }
   if (!isObj(raw)) return { ok: false, why: 'shape' }
-  if (own(raw, 'rev') !== rev) return { ok: false, why: 'rev' }
+  if (revOf(own(raw, 'rev')) !== rev) return { ok: false, why: 'rev' }
   const list = own(raw, 'parts')
   if (!Array.isArray(list)) return { ok: false, why: 'shape' }
   // Bound the work on a hostile huge array: the first part and the newest ones are what the cut keeps.

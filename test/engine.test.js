@@ -5,7 +5,7 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const { makeWindow, fakeFm, fakeSource, fakeAppStorage, fakeClock, item, until, turns, cleanup, lineAnswer, REAL } = require('./helpers')
-const { RETRY_MS, SOURCE_BACKOFF_MS, REQUEST_MS } = require('../dist/lib/engine')
+const { RETRY_MS, SOURCE_BACKOFF_MS, REQUEST_MS, CONTENT_GAP_MS } = require('../dist/lib/engine')
 const { cacheKey } = require('../dist/lib/cache')
 
 test.afterEach(cleanup)
@@ -38,6 +38,8 @@ test('feeds: items a source held before FM subscribed come from its snapshot() (
   const mail = fakeSource('acme.mail', [item('a', 'r1', 10), item('b', 'r1', 20)])
   const w = makeWindow({ sources: [mail] })
   await w.collect()
+  await until(() => w.annotations().length === 1, 'the first annotation')
+  await w.clock.advance(CONTENT_GAP_MS)
   await until(() => w.annotations().length === 2, 'two annotations')
   assert.deepEqual(w.annotations().map((a) => a.id).sort(), ['a', 'b'])
   w.dispose()
@@ -169,15 +171,49 @@ test('content: three nulls in a row back the source off 5 minutes, never a tight
   const mail = fakeSource('acme.mail', items, { content: () => null })
   const w = makeWindow({ sources: [mail] })
   await w.collect()
+  for (let i = 1; i < 3; i++) {
+    await until(() => mail.contentCalls.length === i)
+    await w.clock.advance(CONTENT_GAP_MS)
+  }
   await until(() => mail.contentCalls.length === 3)
   await turns(200)
-  await w.clock.advance(SOURCE_BACKOFF_MS - RETRY_MS[0] - 1)
-  // Retries of the first items fall inside the backoff, so nothing more is asked of the source.
+  // The backoff starts at the third null; the first items' 1-minute retries fall inside it, so nothing more is
+  // asked of the source until it ends.
+  await w.clock.advance(SOURCE_BACKOFF_MS - 1)
   assert.equal(mail.contentCalls.length, 3)
-  await w.clock.advance(RETRY_MS[0] + 1)
+  await w.clock.advance(1)
   await until(() => mail.contentCalls.length > 3, 'asked again after the backoff')
   assert.equal(w.fm.requests.length, 0)
   w.dispose()
+})
+
+test('content: calls to one source are spaced 2 s apart, so a 30-a-minute source never answers null (A2)', async () => {
+  const items = Array.from({ length: 70 }, (_, i) => item(`i${i}`, 'r1', 1000 - i))
+  let w
+  const calls = []
+  const mail = fakeSource('acme.mail', items, {
+    content: (id) => {
+      const now = w.clock.now()
+      calls.push(now)
+      // The sources' limiter (A2): 30 calls in any 60 s, no queue; past that, null.
+      if (calls.filter((t) => t > now - 60000).length > 30) return null
+      return { rev: 'r1', parts: [{ from: 'Dana', text: `Full text of ${id}` }] }
+    },
+  })
+  const chat = fakeSource('acme.chat', [item('c1', 'r1', 1), item('c2', 'r1', 2)], { features: [] })
+  w = makeWindow({ sources: [mail, chat] })
+  await w.collect()
+  // Preview items of another source do not wait behind the spacing.
+  await until(() => w.annotations().filter((a) => a.source === 'acme.chat').length === 2, 'chat lines')
+  for (let i = 0; i < 80 && w.annotations().length < 72; i++) {
+    await w.clock.advance(CONTENT_GAP_MS)
+    await turns(20)
+  }
+  assert.equal(w.annotations().length, 72)
+  const st = JSON.parse((await w.status()).stdout)
+  assert.equal(st.counters.contentNulls, 0)
+  assert.equal(st.counters.lines.content, 70)
+  for (let i = 1; i < calls.length; i++) assert.ok(calls[i] - calls[i - 1] >= CONTENT_GAP_MS)
 })
 
 test('answer: a guardrail is "no line" for that rev, cached, never asked again (this window or another)', async () => {
@@ -357,6 +393,7 @@ test('share setting: content lines are cleared when the source stops sharing and
   assert.equal(w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a')).basis, 'preview')
   mail.features = ['content']
   w.set.emit('acme.mail', 'sync', { items: mail.items, state: 'ok' })
+  await w.clock.advance(CONTENT_GAP_MS)
   await until(() => w.annotations().length === 3, 'the content line again')
   assert.equal(w.events('cleared').length, 1, 'the preview line stays until the content one comes')
   assert.deepEqual(mail.contentCalls, ['a', 'a'])

@@ -15,6 +15,36 @@ const FIRST_SHARE = 0.25 // the item's opening gets at most a quarter of the tex
 const LINE_MAX = 200 // Annotation.line (Inbox's annotate contract)
 const TITLE_MAX = 300 // FeedItem.title's cap
 
+// Sender names with letters outside the Latin script go to the model as "Sender A", "Sender B"... and come back
+// in the line. Measured on fm serve (macOS 27.2.1): a request whose model must write a Cyrillic or Greek
+// sender's name at the start of its line under the JSON schema never answers (Latin, accented Latin and Chinese
+// names answer in about 1 s; without the schema or without "starting with the sender's name" it answers too),
+// and the server stays wedged for every later request until it is restarted. The model writes the placeholder
+// like any Latin name. Every non-Latin name is replaced, not only those two scripts: nobody measured the rest.
+const NON_LATIN_LETTER = /[^\P{L}\p{Script=Latin}]/u
+const placeholder = (i) => `Sender ${i < 26 ? String.fromCharCode(65 + i) : `Z${i}`}`
+
+/** real name -> placeholder for the senders of `input` that need one (the same input always gives the same map). */
+function senderNames(input) {
+  const names = new Map()
+  const add = (n) => {
+    if (typeof n === 'string' && n && !names.has(n) && NON_LATIN_LETTER.test(n)) names.set(n, placeholder(names.size))
+  }
+  if (Array.isArray(input.parts) && input.parts.length > 0) for (const p of input.parts) add(p.from)
+  else add(input.from)
+  return names
+}
+
+/** The model's line with each placeholder put back to the real name (then cut again). */
+function restoreNames(line, input) {
+  if (typeof line !== 'string') return line
+  const names = [...senderNames(input)].sort((a, b) => b[1].length - a[1].length)
+  if (names.length === 0) return line
+  let out = line
+  for (const [real, ph] of names) out = out.split(ph).join(real)
+  return lineOf(out) || line
+}
+
 // The one place the model's instructions live.
 const INSTRUCTIONS = [
   "You read one item from the reader's inbox: a mail thread, a chat thread or an issue, oldest message first.",
@@ -54,9 +84,9 @@ function stamp(ms) {
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`
 }
 
-/** One message as the model reads it: a header line (who, (you), when), then its text. */
-function renderPart(p) {
-  const who = p.from || (p.self ? 'the reader' : 'someone')
+/** One message as the model reads it: a header line (who, (you), when), then its text. `names`: see senderNames. */
+function renderPart(p, names) {
+  const who = (p.from && names && names.get(p.from)) || p.from || (p.self ? 'the reader' : 'someone')
   const head = [who + (p.self ? ' (you)' : ''), p.time ? stamp(p.time) : null].filter(Boolean).join(', ')
   return `[${head}]\n${p.text}`
 }
@@ -68,20 +98,21 @@ const cutEnd = (s, max) => (s.length > max ? `${s.slice(0, Math.max(0, max - 1))
  * then the newest part whole (cut at its end only when it alone is over), then earlier parts going backwards
  * while they fit whole. Left-out parts are said, so the model knows the thread is longer.
  */
-function cutParts(parts, budget) {
+function cutParts(parts, budget, names) {
+  const render = (p) => renderPart(p, names)
   if (parts.length === 0) return ''
-  if (parts.length === 1) return cutEnd(renderPart(parts[0]), budget)
+  if (parts.length === 1) return cutEnd(render(parts[0]), budget)
   const SEP = '\n\n'
-  const first = cutEnd(renderPart(parts[0]), Math.floor(budget * FIRST_SHARE))
+  const first = cutEnd(render(parts[0]), Math.floor(budget * FIRST_SHARE))
   let left = budget - first.length - SEP.length
-  const newest = renderPart(parts[parts.length - 1])
+  const newest = render(parts[parts.length - 1])
   const kept = []
   if (newest.length > left) kept.push(cutEnd(newest, Math.max(0, left)))
   else {
     kept.push(newest)
     left -= newest.length
     for (let i = parts.length - 2; i >= 1; i--) {
-      const t = renderPart(parts[i])
+      const t = render(parts[i])
       if (t.length + SEP.length > left) break
       kept.unshift(t)
       left -= t.length + SEP.length
@@ -102,8 +133,10 @@ function requestBody(input, factor = 1) {
   const images = Array.isArray(input.images) ? input.images : []
   const budget = textBudget(images.length, title, factor)
   // Without content the item's own sender (FeedItem.from) is all the model has to name; with content each part says it.
-  const from = typeof input.from === 'string' && input.from ? `From: ${cutEnd(input.from, 120)}\n` : ''
-  const body = Array.isArray(input.parts) && input.parts.length > 0 ? cutParts(input.parts, budget) : `${from}Preview: ${cutEnd(String(input.preview || ''), budget)}`
+  const names = senderNames(input)
+  const sender = typeof input.from === 'string' && input.from ? names.get(input.from) || input.from : ''
+  const from = sender ? `From: ${cutEnd(sender, 120)}\n` : ''
+  const body = Array.isArray(input.parts) && input.parts.length > 0 ? cutParts(input.parts, budget, names) : `${from}Preview: ${cutEnd(String(input.preview || ''), budget)}`
   const text = `Title: ${title}\n\n${body}`
   const content = images.length === 0 ? text : [{ type: 'text', text }, ...images.map((i) => ({ type: 'image_url', image_url: { url: `data:${i.mime};base64,${i.base64}` } }))]
   return {
@@ -177,4 +210,4 @@ function answerOf(status, body) {
   return { kind: 'retry', code: status }
 }
 
-module.exports = { BUDGET_CHARS, IMAGE_CHARS, INSTRUCTIONS, SCHEMA, ERROR_TEXTS, LINE_MAX, textBudget, cutParts, renderPart, requestBody, lineOf, answerOf }
+module.exports = { BUDGET_CHARS, IMAGE_CHARS, INSTRUCTIONS, SCHEMA, ERROR_TEXTS, LINE_MAX, textBudget, cutParts, renderPart, requestBody, lineOf, answerOf, senderNames, restoreNames }

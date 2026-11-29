@@ -287,6 +287,82 @@ test('stale: an item that moves on while the answer is being written to the cach
   w.dispose()
 })
 
+// The real fm serve (macOS 27.2.1) never answers a request whose model must write a Cyrillic or Greek sender's
+// name under the JSON schema, and stays wedged afterwards: this fake does the same for a Cyrillic name.
+const CYR = new RegExp(`[${String.fromCharCode(0x400)}-${String.fromCharCode(0x4ff)}]`)
+function namingFm() {
+  const fm = fakeFm()
+  fm.chat = (body) => {
+    const t = userText(body)
+    const m = /(?:\nFrom: |\n\[)([^,\]\n]+)/.exec(t)
+    const who = m ? m[1].replace(' (you)', '') : 'Someone'
+    if (CYR.test(who)) return { hang: true }
+    return lineAnswer(`${who} asks you to confirm the deploy.`, true)
+  }
+  return fm
+}
+
+test('names: a Cyrillic sender gets a line with the name as written (the model only sees a placeholder)', async () => {
+  const oleg = String.fromCharCode(0x41e, 0x43b, 0x435, 0x433)
+  const mail = fakeSource('acme.mail', [item('a', 'r1', 30, { from: { name: oleg } })], { content: () => ({ rev: 'r1', parts: [{ from: oleg, text: 'Can you confirm the deploy?' }] }) })
+  const chat = fakeSource('acme.chat', [item('b', 'r1', 20, { from: { name: oleg } })], { features: [] })
+  const w = makeWindow({ fm: namingFm(), sources: [mail, chat] })
+  await w.collect()
+  await until(() => w.annotations().length === 2, 'both lines')
+  assert.deepEqual(w.annotations().map((a) => a.line), [`${oleg} asks you to confirm the deploy.`, `${oleg} asks you to confirm the deploy.`])
+  w.dispose()
+})
+
+test('timeouts: a request that times out restarts fm serve (it stays wedged); two count against the item, other items go on meanwhile', async () => {
+  const fm = fakeFm()
+  fm.chat = (body) => (userText(body).startsWith('Title: Title a') ? { hang: true } : lineAnswer('Fine.'))
+  const mail = fakeSource('acme.mail', [item('a', 'r1', 30), item('b', 'r1', 20)])
+  const w = makeWindow({ fm, sources: [mail] })
+  await w.collect()
+  await until(() => fm.requests.length === 1, 'a asked')
+  await w.clock.advance(REQUEST_MS)
+  await until(() => fm.children[0].exited, 'the wedged child restarted')
+  // While a waits for its retry, b is asked on the new child.
+  await w.clock.advance(5000)
+  await until(() => w.annotations().length === 1, 'b annotated')
+  assert.equal(w.annotations()[0].id, 'b')
+  // Second timeout on a's content: a's line now comes from title + preview, which also hangs here, twice.
+  for (let i = 0; i < 3; i++) {
+    await w.clock.advance(RETRY_MS[0])
+    await w.clock.advance(REQUEST_MS)
+    await w.clock.advance(10000)
+  }
+  const st = JSON.parse((await w.status()).stdout)
+  assert.equal(st.counters.noLine.timeout, 1, JSON.stringify(st.counters))
+  const asked = fm.requests.filter((b) => userText(b).startsWith('Title: Title a'))
+  assert.deepEqual(asked.map((b) => (userText(b).includes('Preview: ') ? 'preview' : 'content')), ['content', 'content', 'preview', 'preview'])
+  assert.equal(w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a')).line, null)
+  assert.equal(st.queue, 0)
+  w.dispose()
+})
+
+test('unload: when the host has already dropped FM\'s declarations, a refused providers() changes nothing and nothing is emitted', async () => {
+  const w = makeWindow({ sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
+  await w.collect()
+  await until(() => w.annotations().length === 1)
+  await turns(50)
+  const before = w.ctx.lines.length
+  let emits = 0
+  w.set.providers = () => {
+    throw new Error('plugin bronos.fm does not declare service "inbox-feed" in services.uses')
+  }
+  w.ctx.services.emit = () => {
+    emits++
+    throw new Error('plugin bronos.fm does not declare service "inbox-annotate" in services.provides')
+  }
+  w.set.remove('nobody')
+  await turns(50)
+  assert.equal(emits, 0, 'no cleared for items that did not go')
+  assert.ok(w.ctx.lines.length - before <= 1, w.ctx.lines.slice(before).join(' | '))
+  assert.doesNotMatch(w.ctx.lines.join('\n'), /does not declare/)
+  w.dispose()
+})
+
 test("answer: an answer over 1 MiB is the item's fault (retried at 1 minute), not the server's", async () => {
   const fm = fakeFm()
   let n = 0

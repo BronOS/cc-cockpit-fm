@@ -129,6 +129,23 @@ test('answer: a 200 that is not JSON or has no choice or message is a glitch of 
   }
 })
 
+test('names: a sender name with letters outside the Latin script goes to the model as a placeholder, and comes back in the line', () => {
+  const oleg = String.fromCharCode(0x41e, 0x43b, 0x435, 0x433)
+  const nikos = String.fromCharCode(0x39d, 0x3af, 0x3ba, 0x3bf, 0x3c2)
+  const input = { title: 'Deploy', parts: [{ from: oleg, text: 'Can you confirm?' }, { from: 'José Müller', text: 'Yes' }, { from: nikos, self: true, text: 'And me?' }] }
+  const text = userText(p.requestBody(input))
+  assert.ok(!text.includes(oleg) && !text.includes(nikos), text)
+  assert.match(text, /\[Sender A\]/)
+  assert.match(text, /\[José Müller/)
+  assert.match(text, /\[Sender B \(you\)/)
+  assert.equal(p.restoreNames('Sender A asks if the deploy is confirmed; Sender B waits.', input), `${oleg} asks if the deploy is confirmed; ${nikos} waits.`)
+  const preview = { title: 'Deploy', preview: 'Can you confirm?', from: oleg }
+  assert.match(userText(p.requestBody(preview)), /^Title: Deploy\n\nFrom: Sender A\n/)
+  assert.equal(p.restoreNames('Sender A asks.', preview), `${oleg} asks.`)
+  // Latin names (accents too) and lines without a placeholder are left alone.
+  assert.equal(p.restoreNames('José asks.', input), 'José asks.')
+})
+
 test('answer: the line is cut at 199 without splitting a surrogate pair; invisible and direction characters go', () => {
   const emoji = String.fromCodePoint(0x1f600)
   assert.equal(p.lineOf('a'.repeat(198) + emoji + 'tail'), 'a'.repeat(198) + '…')

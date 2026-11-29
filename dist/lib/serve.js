@@ -256,6 +256,16 @@ function createServe(opts) {
         void check()
       }
     },
+    /** A request timed out: fm serve stays wedged after one (measured), so kill it; the exit restarts it. */
+    restart() {
+      if (!s.child || s.stopped) return
+      const child = s.child
+      set('starting', 'restarting: a request timed out')
+      log.warn('fm: a request timed out: restarting fm serve')
+      try {
+        child.kill()
+      } catch {}
+    },
     ready: () => s.state === 'ready',
     get socket() {
       return s.socket

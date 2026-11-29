@@ -21,7 +21,7 @@
 // Logs carry counts and states only: never item text, a line or a picture.
 
 const { contentOf } = require('./content')
-const { requestBody, answerOf } = require('./prompt')
+const { requestBody, answerOf, restoreNames } = require('./prompt')
 const { keyOf, realClock, withTimeout, why } = require('./util')
 
 const RETRY_MS = Object.freeze([60000, 5 * 60000, 30 * 60000])
@@ -85,12 +85,15 @@ function createEngine(deps) {
     lastError = { category, code: code ?? null, at: clock.now() }
   }
 
+  let emitFailed = false
   function emit(event, data) {
     try {
       deps.emit(event, data)
     } catch (e) {
-      // A fixed word: a collector's listener can throw its own text (message or name) through the emit.
-      log.warn(`emit ${event}: failed`)
+      // A fixed word: a collector's listener can throw its own text (message or name) through the emit. Logged
+      // once: while the host unloads FM (its declarations go before its deactivate) every emit is refused.
+      if (!emitFailed) log.warn(`emit ${event}: failed (later failures are not logged)`)
+      emitFailed = true
     }
   }
 
@@ -341,8 +344,24 @@ function createEngine(deps) {
           basis = 'content'
         }
       }
-      const outcome = await ask(q, input)
+      let outcome = await ask(q, input)
       if (outcome.kind === 'later') return // the server's trouble, not the item's: waits for ready
+      if (outcome.kind === 'timeout') {
+        // A request that never answers counts against the item, so one item can never hold the queue: the first
+        // is retried at 1 minute (other items go on meanwhile), the second moves a content item to title +
+        // preview at once, and a preview request that times out twice is "no line" for this rev.
+        if (!live(q)) return
+        q.timeouts = (q.timeouts || 0) + 1
+        if (q.timeouts < 2) return retry(q, it)
+        q.timeouts = 0
+        if (!q.fallback && it.hasContent) {
+          q.fallback = true
+          q.attempts = 0
+          q.notBefore = 0
+          return
+        }
+        outcome = { kind: 'noLine', why: 'timeout' }
+      }
       if (outcome.kind === 'retry') {
         if (live(q)) retry(q, it)
         return
@@ -420,9 +439,11 @@ function createEngine(deps) {
         }
         if (e && e.timeout) {
           noteError('timeout')
-          // A request that never answers may be a wedged server: look at it now, not at the next 5-minute check.
-          deps.serve.trouble()
-          return { kind: 'retry' }
+          // A request that never answers leaves fm serve wedged for every later one while /health still answers
+          // (measured): restart it now. An owner without restart() gets a check at once.
+          if (typeof deps.serve.restart === 'function') deps.serve.restart()
+          else deps.serve.trouble()
+          return { kind: 'timeout' }
         }
         noteError('socket')
         deps.serve.trouble()
@@ -433,6 +454,8 @@ function createEngine(deps) {
       }
       q.socketFails = 0
       const a = answerOf(res.status, res.json)
+      // The model wrote placeholders for non-Latin sender names (lib/prompt.js): the real names go back in.
+      if (a.kind === 'line') a.line = restoreNames(a.line, input)
       if (a.kind === 'overflow') {
         if (factor === 1) {
           counters.overflowRetries++

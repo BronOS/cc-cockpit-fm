@@ -270,7 +270,7 @@ function createSources(set, opts = {}) {
     if (!r) {
       // An event before the onChange that announces its provider: join it now (its snapshot covers
       // anything it emitted before Inbox subscribed), and buffer this event behind that snapshot.
-      const p = providers().find((x) => x.pluginId === pluginId)
+      const p = (providers() || []).find((x) => x.pluginId === pluginId)
       if (!p) return
       r = join(p)
     }
@@ -299,13 +299,20 @@ function createSources(set, opts = {}) {
     changed(pluginId)
   }
 
+  /**
+   * The providers now, or null when the set refuses to answer: the host drops FM's declarations before its
+   * deactivate on unload, and then "no providers" would read as every source leaving (a `cleared` for every line,
+   * refused too). A refusal changes nothing; logged once.
+   */
+  let refusedLogged = false
   function providers() {
     try {
       const list = set.providers()
       return Array.isArray(list) ? list.filter((p) => p && typeof p.pluginId === 'string') : []
     } catch (e) {
-      log.warn('sources: providers() failed')
-      return []
+      if (!refusedLogged) log.warn('sources: providers() refused; the sources are kept as they are')
+      refusedLogged = true
+      return null
     }
   }
 
@@ -320,6 +327,7 @@ function createSources(set, opts = {}) {
   async function sync() {
     if (disposed) return
     const list = providers()
+    if (list === null) return
     const ids = new Set(list.map((p) => p.pluginId))
     for (const id of [...sources.keys()]) {
       if (ids.has(id)) continue

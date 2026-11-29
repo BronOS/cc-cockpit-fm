@@ -28,7 +28,8 @@ Plain JavaScript, no build step. `npm test` runs the unit tests (node:test, no d
   has no sign-in. Ready once `GET /health` reports the `system` model available (every 2 s for 30 s after a
   start, then every 5 minutes; after a failed check the next one comes 2 s later). A child that exits restarts
   after 2 s, doubling to 5 minutes; one that answered before and then fails 3 checks in a row (wedged) is killed
-  and restarted the same way, and a chat request that times out brings a check at once. Socket folders of
+  and restarted the same way. A chat request that times out (60 s) restarts it at once: measured, fm serve stays
+  wedged for every later request after one that never answers, while `/health` still answers. Socket folders of
   windows that are gone are swept at start: real folders owned by you only, never a link or another user's.
 - **No Inbox, no work**: nothing starts until a collector calls `snapshot()` of `inbox-annotate`. That call is
   remembered in the project's storage ("armed") as 3 lives, so after a reload FM starts at once and sends Inbox a
@@ -47,7 +48,13 @@ Plain JavaScript, no build step. `npm test` runs the unit tests (node:test, no d
   out; `needsReply: true` adds the label `needs-reply` (usable in Inbox rules). A guardrail, a refusal, an empty
   answer or unreadable message content is "no line" for that rev and never asked again. Other errors (a 200 with no
   usable choice, an answer over 1 MiB included) are retried at 1, 5 and 30 minutes; content that keeps failing
-  falls back to title and preview. Paused is checked right before every request.
+  falls back to title and preview. A request that times out counts against the item: retried at 1 minute, the
+  second moves a content item to title + preview at once, and a preview request that times out twice is "no line"
+  (`timeout`) for that rev, so one item never holds the queue; other items are worked while it waits. Paused is
+  checked right before every request.
+- **Sender names** with letters outside the Latin script (Cyrillic, Greek, ...) go to the model as "Sender A",
+  "Sender B" and are put back in the line. Measured on macOS 27.2.1: asked to start its line with a Cyrillic or
+  Greek name under the JSON schema, the model never answers (Latin, accented and Chinese names were fine).
 - **Content**: each part is cut to 10,000 characters, then the thread to 50,000 (the oldest parts go, never the
   first or the newest). A source with nothing to read (`parts: []`) gets its line from title + preview at once;
   with pictures that line still counts as content (the model saw them), so turning the source's sharing off
@@ -74,7 +81,7 @@ Status is this window's, from memory: it never waits on the model.
 | Key | Meaning |
 |---|---|
 | `model.state` | `idle` (no collector has asked: no Inbox in this window), `starting` (spawned or restarting, not yet answering), `ready`, `notReady` (fm serve answers but the model is not available), `license` (fm exited 69: run `sudo fm license`), `noFm` (`fm` cannot run here), `noProcesses` (an app without `ctx.processes`), `error` (no socket folder could be made, or the host refused the spawn for another reason: tried again in 5 minutes) |
-| `model.reason` | why, one line, or null: macOS's reason from `/health` (`assetIsNotReady`), `restarting`, `no socket`, `not answering` (a check failed; three in a row restart a child that answered before), `this plugin runs too many processes`, `the host refused to start fm serve` |
+| `model.reason` | why, one line, or null: macOS's reason from `/health` (`assetIsNotReady`), `restarting`, `no socket`, `not answering` (a check failed; three in a row restart a child that answered before), `restarting: a request timed out`, `this plugin runs too many processes`, `the host refused to start fm serve` |
 | `model.pid` | the `fm serve` child's pid, or null when none runs |
 | `model.restarts` | restarts after an exit since this window started |
 | `paused` | the Paused setting |
@@ -86,7 +93,7 @@ Status is this window's, from memory: it never waits on the model.
 | `counters.requests` | model requests sent (an overflow retry counts twice) |
 | `counters.cacheHits` | items answered from the cache without a request |
 | `counters.lines.content`, `.preview` | lines made from full content, from title + preview |
-| `counters.noLine.<why>` | answers that made no line, final for that rev: `guardrail`, `refusal`, `filter` (content filter), `empty`, `bad` (unreadable), `overflow` (still too long at half) |
+| `counters.noLine.<why>` | answers that made no line, final for that rev: `guardrail`, `refusal`, `filter` (content filter), `empty`, `bad` (unreadable), `overflow` (still too long at half), `timeout` (title + preview timed out twice) |
 | `counters.contentNulls` | `content` calls that gave nothing usable (null, a failure, a wrong rev) |
 | `counters.overflowRetries` | requests asked again with half the text |
 | `counters.claimsLost` | items another window was already asking for |
@@ -109,8 +116,8 @@ picture or the model's own error text. A failed call of another plugin is logged
   (FM closes its stdin at once anyway, for the license prompt). The next start's sweep removes the orphan's
   socket folder, so nobody can reach it, but not the process: `pkill -f 'fm serve --socket'` ends it. Read from
   the host's code (`src/host/shutdown.ts`), not run.
-- **`/health` answering while chat requests hang**: each request times out after 60 s and the item is retried
-  at 1, 5 and 30 minutes, but the child is not restarted (its health checks pass).
+- **A request that hangs costs up to 60 s** before FM restarts fm serve; the queue waits that long (one request at
+  a time). Other non-Latin scripts than Cyrillic and Greek were not measured; their names get placeholders anyway.
 
 ## Tests
 

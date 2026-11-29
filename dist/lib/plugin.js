@@ -12,6 +12,8 @@ const cli = require('./cli')
 const { realClock, why } = require('./util')
 
 const ANNOTATE = 'inbox-annotate'
+const ARMED_KEY = 'armed'
+const ARMED_LIVES = 3
 const FEED = 'inbox-feed'
 
 function start(ctx, opts = {}) {
@@ -57,17 +59,22 @@ function start(ctx, opts = {}) {
     feedsReady = sources.start().catch((e) => log.warn(`feeds: start failed (${(e && e.name) || 'Error'})`))
   }
 
-  // "Armed": a collector has called snapshot() in this project before. Kept in the project's storage, so it
-  // survives this plugin's reloads and a project without Inbox never arms. An armed FM starts at activation (the
-  // app may merge a reload's leave and join, and then the collector never asks the new instance).
+  // "Armed": a collector has called snapshot() in this project lately. The app may merge a reload's leave and
+  // join into one change, and then the collector never asks the new instance, so an armed FM starts at activation.
+  // Kept in the project's storage as a count of lives: each snapshot() sets 3, each start without one uses one,
+  // and at 0 FM waits for a snapshot() again. So a project whose Inbox is gone stops reading full items and running
+  // the model after 3 starts, and a project without Inbox never arms. (The first FM stored `true`: armed.)
   const storage = ctx.storage && typeof ctx.storage.get === 'function' ? ctx.storage : null
-  let armed = false
+  let asked = false
   if (storage) {
-    storage.get('armed').then(
+    storage.get(ARMED_KEY).then(
       (v) => {
-        if (v !== true || armed) return
-        armed = true
-        log.info('armed: starting without a snapshot() call')
+        // A snapshot() came first: it already set the lives back to 3 and started the work.
+        if (asked) return
+        const lives = v === true ? ARMED_LIVES : Number.isInteger(v) ? Math.min(Math.max(v, 0), ARMED_LIVES) : 0
+        if (lives === 0) return
+        storage.set(ARMED_KEY, lives - 1).catch((e) => log.warn(`storage: ${why(e)}`))
+        log.info(`armed: starting without a snapshot() call (${lives - 1} more such starts)`)
         engine.arm(feedsReady)
       },
       (e) => log.warn(`storage: ${why(e)}`)
@@ -78,9 +85,9 @@ function start(ctx, opts = {}) {
     describe: async () => ({ label: 'Summary' }),
     features: async () => [],
     snapshot: async () => {
-      if (!armed && storage) {
-        armed = true
-        storage.set('armed', true).catch((e) => log.warn(`storage: ${why(e)}`))
+      if (!asked) {
+        asked = true
+        if (storage) storage.set(ARMED_KEY, ARMED_LIVES).catch((e) => log.warn(`storage: ${why(e)}`))
       }
       return engine.snapshot()
     },
@@ -121,4 +128,4 @@ function start(ctx, opts = {}) {
   }
 }
 
-module.exports = { start, ANNOTATE, FEED }
+module.exports = { start, ANNOTATE, FEED, ARMED_LIVES }

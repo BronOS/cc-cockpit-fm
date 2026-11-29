@@ -435,7 +435,7 @@ test('armed: after a reload with no second snapshot() call, FM starts, syncs its
   const w1 = makeWindow({ appStorage, storage, sources: [fakeSource('acme.mail', items, { features: [] })] })
   await w1.collect()
   await until(() => w1.annotations().length === 1)
-  assert.equal(storage.map.get('armed'), true)
+  assert.equal(storage.map.get('armed'), 3)
   w1.dispose()
   // The reloaded instance: same project storage, same cache, and nobody calls snapshot().
   const mail = fakeSource('acme.mail', items, { features: [] })
@@ -452,6 +452,45 @@ test('armed: after a reload with no second snapshot() call, FM starts, syncs its
   await turns(200)
   assert.equal(w3.processes.spawned.length, 0)
   assert.equal(w3.events('sync').length, 0)
+})
+
+test('armed: each start without a snapshot() call uses one of 3 lives; then FM stays idle (Inbox is gone)', async () => {
+  const storage = fakeAppStorage()
+  storage.map.set('armed', 3)
+  for (const left of [2, 1, 0]) {
+    const w = makeWindow({ storage, sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
+    await w.waitReady()
+    await until(() => w.annotations().length === 1, 'annotated while armed')
+    assert.equal(storage.map.get('armed'), left)
+    w.dispose()
+  }
+  const idle = makeWindow({ storage, sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
+  await turns(200)
+  assert.equal(idle.processes.spawned.length, 0, 'no lives left: no child, no content reads')
+  assert.equal(storage.map.get('armed'), 0)
+  // A collector asking again gives the 3 lives back.
+  await idle.collect()
+  assert.equal(storage.map.get('armed'), 3)
+  idle.dispose()
+})
+
+test('armed: a snapshot() that comes before the stored count is read keeps the 3 lives; the old true counts as armed', async () => {
+  const storage = fakeAppStorage()
+  storage.map.set('armed', 1)
+  const w = makeWindow({ storage, sources: [] })
+  // No await before it: the activation's read of the count is still out.
+  const snap = w.annotate.snapshot()
+  await snap
+  await turns(50)
+  assert.equal(storage.map.get('armed'), 3)
+  w.dispose()
+  const legacy = fakeAppStorage()
+  legacy.map.set('armed', true)
+  const w2 = makeWindow({ storage: legacy, sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
+  await w2.waitReady()
+  await until(() => w2.annotations().length === 1, 'annotated')
+  assert.equal(legacy.map.get('armed'), 2)
+  w2.dispose()
 })
 
 test('stale: an answer for a rev that moved on during the request is cached, not emitted', async () => {

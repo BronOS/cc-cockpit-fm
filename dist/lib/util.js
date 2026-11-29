@@ -38,4 +38,8 @@ const keyOf = (source, id) => `${source}\u0000${id}`
 /** sha256 of the parts joined by NUL, base64url (43 characters): the storage keys' hash. */
 const hash = (...parts) => crypto.createHash('sha256').update(parts.join('\u0000')).digest('base64url')
 
-module.exports = { isObj, own, why, realClock, withTimeout, keyOf, hash }
+// Zero-width and direction characters (U+200B-200F, U+202A-202E, U+2066-2069): invisible, and the direction ones
+// reorder what a row shows (a line could look like another), so they never go into text FM emits.
+const INVISIBLE = /[\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g
+
+module.exports = { INVISIBLE, isObj, own, why, realClock, withTimeout, keyOf, hash }

@@ -318,20 +318,26 @@ function createEngine(deps) {
     try {
       if (await fromCache(q)) return
       const it = items.get(keyOf(q.source, q.id))
-      let useContent = it.hasContent && !q.fallback
-      let nothingToRead = false
+      // The basis says what the model saw: anything read through `content` (text or a picture) is 'content', so
+      // turning sharing off clears it; title + preview alone is 'preview'.
+      let basis = 'preview'
+      let fallback = q.fallback && it.hasContent
       let input = { title: it.title, preview: it.preview, from: it.from }
-      if (useContent) {
+      if (it.hasContent && !q.fallback) {
         const got = await fetchContent(q, it)
         if (!live(q)) return
         if (!got) return retry(q, it)
         if (got.parts.length === 0) {
-          // Nothing to read (an empty mail, only deleted messages): title + preview now, with any pictures, and
-          // done for this rev like a fallback (never redone while the source shares content).
-          useContent = false
-          nothingToRead = true
+          // Nothing to read (an empty mail, only deleted messages): title + preview now, never retried. With
+          // pictures it is still a content line (the model saw them); without, it is done for this rev like a
+          // fallback (never redone while the source shares content).
           input = { title: it.title, preview: it.preview, from: it.from, images: got.images }
-        } else input = { title: it.title, parts: got.parts, images: got.images }
+          if (got.images.length > 0) basis = 'content'
+          else fallback = true
+        } else {
+          input = { title: it.title, parts: got.parts, images: got.images }
+          basis = 'content'
+        }
       }
       const outcome = await ask(q, input)
       if (outcome.kind === 'later') return // the server's trouble, not the item's: waits for ready
@@ -339,11 +345,17 @@ function createEngine(deps) {
         if (live(q)) retry(q, it)
         return
       }
-      const r = { source: q.source, id: q.id, rev: q.rev, line: outcome.kind === 'line' ? outcome.line : null, labels: outcome.kind === 'line' ? outcome.labels : [], basis: useContent ? 'content' : 'preview', fallback: (q.fallback || nothingToRead) && it.hasContent }
+      const r = { source: q.source, id: q.id, rev: q.rev, line: outcome.kind === 'line' ? outcome.line : null, labels: outcome.kind === 'line' ? outcome.labels : [], basis, fallback: basis === 'preview' && fallback }
       if (r.line) counters.lines[r.basis]++
       else counters.noLine[outcome.why] = (counters.noLine[outcome.why] || 0) + 1
       try {
-        await deps.cache.put(r)
+        // The item moved on during the request: its answer is still cached for a window at the old rev, unless the
+        // cache already holds another rev (most likely the newer one, from another window), which it must not
+        // overwrite.
+        const now = items.get(keyOf(q.source, q.id))
+        const stale = !now || now.rev !== r.rev
+        const there = stale ? await deps.cache.get(r.source, r.id) : null
+        if (!there || there.rev === r.rev) await deps.cache.put(r)
       } catch (e) {
         noteError('cache')
         log.warn(`cache: put: ${why(e)}`)
@@ -387,6 +399,9 @@ function createEngine(deps) {
   /** One model request, with the overflow retry at half the text. */
   async function ask(q, input) {
     for (const factor of [1, 0.5]) {
+      // Checked right before each request, the overflow retry included: Paused (or a dispose) may have come while
+      // the content call or the first request was out. The entry stays queued for later.
+      if (disposed || paused()) return { kind: 'later' }
       if (!deps.serve.ready() || !deps.serve.socket) return { kind: 'later' }
       let res
       try {
@@ -394,6 +409,12 @@ function createEngine(deps) {
         batch.requests++
         res = await deps.post(deps.serve.socket, requestBody(input, factor), REQUEST_MS)
       } catch (e) {
+        if (e && e.tooBig) {
+          // The model's answer for this item was too long: the item's trouble, retried later like an error.
+          noteError('tooBig')
+          q.socketFails = 0
+          return { kind: 'retry' }
+        }
         if (e && e.timeout) {
           noteError('timeout')
           // A request that never answers may be a wedged server: look at it now, not at the next 5-minute check.

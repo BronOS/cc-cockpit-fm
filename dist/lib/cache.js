@@ -17,6 +17,7 @@
 //   rev's answer.
 
 const { hash, isObj, own, realClock, why } = require('./util')
+const { lineOf } = require('./prompt')
 
 const KEEP = 5000
 const PRUNE_ABOVE = 5500
@@ -39,7 +40,8 @@ function entryOf(raw, source, id) {
     source,
     id,
     rev,
-    line: line === null || line.length === 0 ? null : line.slice(0, 200),
+    // Read through the same cleaning as a fresh answer: a value an older FM wrote may carry what it now takes out.
+    line: line === null ? null : lineOf(line),
     labels: Array.isArray(labels) ? labels.filter((l) => typeof l === 'string' && l.length >= 1 && l.length <= 40).slice(0, 5) : [],
     basis,
     fallback: own(raw, 'fallback') === true,

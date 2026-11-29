@@ -7,7 +7,7 @@
 // the model's 8,192 tokens, which leaves room for the answer. A context overflow the estimate still missed is
 // retried once with half the text.
 
-const { isObj, own } = require('./util')
+const { INVISIBLE, isObj, own } = require('./util')
 
 const BUDGET_CHARS = 12000 // 6K tokens at 2 characters a token
 const IMAGE_CHARS = 400 // 200 tokens per picture at the same rate
@@ -118,12 +118,19 @@ function requestBody(input, factor = 1) {
   }
 }
 
-/** The model's line: one line, whitespace folded, at most 200 characters, or null when nothing is left. */
+/**
+ * The model's line: one line, whitespace folded, invisible and direction characters taken out, at most 200
+ * characters (cut never inside a surrogate pair), or null when nothing is left. Cached lines are read through it too.
+ */
 function lineOf(v) {
   if (typeof v !== 'string') return null
-  const one = v.replace(/[\s\x00-\x1f\x7f-\x9f]+/g, ' ').trim()
+  const one = v.slice(0, LINE_MAX * 8).replace(INVISIBLE, '').replace(/[\s\x00-\x1f\x7f-\x9f]+/g, ' ').trim()
   if (!one) return null
-  return one.length > LINE_MAX ? `${one.slice(0, LINE_MAX - 1)}…` : one
+  if (one.length <= LINE_MAX) return one
+  let cut = one.slice(0, LINE_MAX - 1)
+  const last = cut.charCodeAt(cut.length - 1)
+  if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1)
+  return `${cut}…`
 }
 
 const errorMessage = (body) => {
@@ -135,16 +142,18 @@ const errorMessage = (body) => {
 /**
  * What an answer means. `{ kind: 'line', line, labels }`; `{ kind: 'noLine', why }` (final for that
  * rev: guardrail, refusal, filter, empty, bad); `{ kind: 'overflow' }`; `{ kind: 'retry', code }` (anything
- * else: an unknown 500 is retried, never cached as no line). `body` is the parsed JSON or null. Never throws.
+ * else: an unknown 500 is retried, never cached as no line). Only the model's own message content being unreadable
+ * (`bad`) is final; a 200 that is not JSON or has no choice or message is a glitch of the server and is retried.
+ * `body` is the parsed JSON or null. Never throws.
  */
 function answerOf(status, body) {
   if (status === 200) {
     const choices = isObj(body) ? own(body, 'choices') : null
     const choice = Array.isArray(choices) ? choices[0] : null
-    if (!isObj(choice)) return { kind: 'noLine', why: 'bad' }
+    if (!isObj(choice)) return { kind: 'retry', code: status }
     if (own(choice, 'finish_reason') === 'content_filter') return { kind: 'noLine', why: 'filter' }
     const msg = own(choice, 'message')
-    if (!isObj(msg)) return { kind: 'noLine', why: 'bad' }
+    if (!isObj(msg)) return { kind: 'retry', code: status }
     const refusal = own(msg, 'refusal')
     if (refusal !== null && refusal !== undefined) return { kind: 'noLine', why: 'refusal' }
     const content = own(msg, 'content')

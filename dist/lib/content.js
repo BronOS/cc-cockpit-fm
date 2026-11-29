@@ -8,20 +8,31 @@
 // - Pictures: at most 4, the four types only, each 1 byte to 700 KiB, and the magic bytes must match the
 //   mime (a truncated or mislabelled picture made the model invent "a black screen"). A bad picture is
 //   dropped alone; the text stays.
-// - No text at all is null: the item then goes the title + preview way after its retries.
+// - Nothing to read (`parts: []`, or parts with no text left: an empty mail, only deleted messages) is an answer,
+//   not a failure: `ok` with no parts, and the line is made from title + preview at once, pictures included.
+//   Only `null` means "not now" and is retried.
 
 const { isObj, own } = require('./util')
 
 const CONTENT_CAPS = Object.freeze({ text: 50000, from: 120, parts: 200, images: 4, imageBytes: 700 * 1024 })
 const MIMES = Object.freeze(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
 
-/** Whether `b` starts the way a `mime` file must (PNG, JPEG, GIF87a/89a, RIFF....WEBP). */
+/**
+ * Whether `b` starts and ends the way a `mime` file must: a truncated picture has the right start and a missing
+ * end. PNG: the signature, then the IEND chunk last; JPEG: FF D8 FF ... FF D9; GIF87a/89a ... 3B; WebP: RIFF, a
+ * size field equal to the length less 8, WEBP.
+ */
 function magicOk(mime, b) {
-  const at = (i, bytes) => b.length >= i + bytes.length && bytes.every((x, k) => b[i + k] === x)
-  if (mime === 'image/png') return at(0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
-  if (mime === 'image/jpeg') return at(0, [0xff, 0xd8, 0xff])
-  if (mime === 'image/gif') return at(0, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) || at(0, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61])
-  if (mime === 'image/webp') return at(0, [0x52, 0x49, 0x46, 0x46]) && at(8, [0x57, 0x45, 0x42, 0x50])
+  const at = (i, bytes) => i >= 0 && b.length >= i + bytes.length && bytes.every((x, k) => b[i + k] === x)
+  const end = (bytes) => at(b.length - bytes.length, bytes)
+  if (mime === 'image/png') return at(0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) && end([0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82])
+  if (mime === 'image/jpeg') return at(0, [0xff, 0xd8, 0xff]) && end([0xff, 0xd9])
+  if (mime === 'image/gif') return (at(0, [0x47, 0x49, 0x46, 0x38, 0x37, 0x61]) || at(0, [0x47, 0x49, 0x46, 0x38, 0x39, 0x61])) && end([0x3b])
+  if (mime === 'image/webp') {
+    if (!at(0, [0x52, 0x49, 0x46, 0x46]) || !at(8, [0x57, 0x45, 0x42, 0x50])) return false
+    const size = b[4] | (b[5] << 8) | (b[6] << 16) | (b[7] << 24)
+    return size >>> 0 === b.length - 8
+  }
   return false
 }
 
@@ -88,8 +99,9 @@ function imageOf(raw) {
 }
 
 /**
- * `content(id)`'s answer checked against the queued `rev`: `{ ok: true, parts, images, droppedImages }` or
- * `{ ok: false, why }` with `why` one of `null` (the source said null), `shape`, `rev`, `empty`. Never throws.
+ * `content(id)`'s answer checked against the queued `rev`: `{ ok: true, parts, images, droppedImages }` (`parts`
+ * may be empty: nothing to read) or `{ ok: false, why }` with `why` one of `null` (the source said null), `shape`,
+ * `rev`. Never throws.
  */
 function contentOf(raw, rev) {
   if (raw === null || raw === undefined) return { ok: false, why: 'null' }
@@ -105,7 +117,6 @@ function contentOf(raw, rev) {
     if (part) parts.push(part)
   }
   parts = capParts(parts, CONTENT_CAPS.text)
-  if (parts.length === 0) return { ok: false, why: 'empty' }
   const rawImages = own(raw, 'images')
   const images = []
   let droppedImages = 0

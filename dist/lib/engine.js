@@ -306,13 +306,20 @@ function createEngine(deps) {
     try {
       if (await fromCache(q)) return
       const it = items.get(keyOf(q.source, q.id))
-      const useContent = it.hasContent && !q.fallback
+      let useContent = it.hasContent && !q.fallback
+      let nothingToRead = false
       let input = { title: it.title, preview: it.preview, from: it.from }
       if (useContent) {
         const got = await fetchContent(q, it)
         if (!live(q)) return
         if (!got) return retry(q, it)
-        input = { title: it.title, parts: got.parts, images: got.images }
+        if (got.parts.length === 0) {
+          // Nothing to read (an empty mail, only deleted messages): title + preview now, with any pictures, and
+          // done for this rev like a fallback (never redone while the source shares content).
+          useContent = false
+          nothingToRead = true
+          input = { title: it.title, preview: it.preview, from: it.from, images: got.images }
+        } else input = { title: it.title, parts: got.parts, images: got.images }
       }
       const outcome = await ask(q, input)
       if (outcome.kind === 'later') return // the server's trouble, not the item's: waits for ready
@@ -320,7 +327,7 @@ function createEngine(deps) {
         if (live(q)) retry(q, it)
         return
       }
-      const r = { source: q.source, id: q.id, rev: q.rev, line: outcome.kind === 'line' ? outcome.line : null, labels: outcome.kind === 'line' ? outcome.labels : [], basis: useContent ? 'content' : 'preview', fallback: q.fallback && it.hasContent }
+      const r = { source: q.source, id: q.id, rev: q.rev, line: outcome.kind === 'line' ? outcome.line : null, labels: outcome.kind === 'line' ? outcome.labels : [], basis: useContent ? 'content' : 'preview', fallback: (q.fallback || nothingToRead) && it.hasContent }
       if (r.line) counters.lines[r.basis]++
       else counters.noLine[outcome.why] = (counters.noLine[outcome.why] || 0) + 1
       try {

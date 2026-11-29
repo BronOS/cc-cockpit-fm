@@ -166,6 +166,24 @@ test('content: a null or wrong-rev answer is retried at 1, 5 and 30 minutes, the
   w.dispose()
 })
 
+test('content: nothing to read ({ rev, parts: [] }) makes the line from title + preview at once, with its pictures, no retry', async () => {
+  const GIF = Uint8Array.from(Buffer.from('R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==', 'base64'))
+  const mail = fakeSource('acme.mail', [item('a', 'r1', 30)], { content: () => ({ rev: 'r1', parts: [], images: [{ mime: 'image/gif', bytes: GIF }] }) })
+  const w = makeWindow({ sources: [mail] })
+  await w.collect()
+  await until(() => w.annotations().length === 1)
+  const body = w.fm.requests[0].messages[1].content
+  assert.equal(body[0].text, 'Title: Title a\n\nPreview: Preview of a')
+  assert.equal(body[1].type, 'image_url')
+  const cached = w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a'))
+  assert.equal(cached.basis, 'preview')
+  assert.equal(cached.fallback, true)
+  await w.clock.advance(60 * 60000)
+  assert.deepEqual(mail.contentCalls, ['a'])
+  assert.equal(w.fm.requests.length, 1)
+  assert.equal(JSON.parse((await w.status()).stdout).counters.contentNulls, 0)
+})
+
 test('content: three nulls in a row back the source off 5 minutes, never a tight loop', async () => {
   const items = Array.from({ length: 5 }, (_, i) => item(`i${i}`, 'r1', 100 - i))
   const mail = fakeSource('acme.mail', items, { content: () => null })

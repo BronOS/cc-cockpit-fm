@@ -55,8 +55,8 @@ Plain JavaScript, no build step. `npm test` runs the unit tests (node:test, no d
 - **Sender names** in Cyrillic or Greek go to the model in Latin letters by a fixed table (Олег as Oleg, Дмитрий
   Орлов as Dmitrii Orlov, Νίκος as Nikos), and each such word in the line is put back as written, so a shortened
   name ("Dmitrii") comes back too. A word the item already holds in Latin (another sender called Oleg) is not put
-  back alone, and stays readable Latin. Names in other non-Latin scripts go as "Sender A", "Sender B" and are put
-  back whole. Measured on macOS 27.2.1: asked to start its line with a Cyrillic, Greek, Georgian or Devanagari name
+  back alone, and stays readable Latin. Chinese, Japanese and Thai names go as written (measured: the model writes
+  them as given). Names in other non-Latin scripts go as "Sender A", "Sender B" and are put back whole. Measured on macOS 27.2.1: asked to start its line with a Cyrillic, Greek, Georgian or Devanagari name
   under the JSON schema, the model never answers (Latin names answer in about 1 s).
 - **Content**: each part is cut to 10,000 characters, then the thread to 50,000 (the oldest parts go, never the
   first or the newest). A source with nothing to read (`parts: []`) gets its line from title + preview at once;

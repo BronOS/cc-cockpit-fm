@@ -237,6 +237,18 @@ test('names: a transliterated word that the item already holds in Latin (another
   assert.equal(p.restoreNames('Erin asks; Ivan waits; Erin Petr too.', two), 'Erin asks; Иван waits; Эрин Пётр too.')
 })
 
+test('names: Chinese, Japanese and Thai names go to the model as written; Georgian still gets a placeholder', () => {
+  for (const name of ['王伟', '田中', 'ターニャ', 'すずき はなこ', 'สมชาย', 'Li 王']) {
+    const input = { title: 'T', parts: [{ from: name, text: 'x' }] }
+    assert.match(userText(p.requestBody(input)), new RegExp(`\\[${name}\\]`), name)
+    assert.equal(p.senderNames(input).size, 0, name)
+    assert.equal(p.restoreNames(`${name} asks.`, input), `${name} asks.`)
+  }
+  assert.match(userText(p.requestBody({ title: 'T', parts: [{ from: 'გიორგი', text: 'x' }] })), /\[Sender A\]/)
+  // A name mixing such a script with another non-Latin one gets a placeholder.
+  assert.match(userText(p.requestBody({ title: 'T', parts: [{ from: '王 გიორგი', text: 'x' }] })), /\[Sender A\]/)
+})
+
 test('answer: the line is cut at 199 without splitting a surrogate pair; invisible and direction characters go', () => {
   const emoji = String.fromCodePoint(0x1f600)
   assert.equal(p.lineOf('a'.repeat(198) + emoji + 'tail'), 'a'.repeat(198) + '…')

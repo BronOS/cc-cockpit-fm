@@ -1,0 +1,462 @@
+'use strict'
+// The work through `start(ctx)`, with
+// fake feeds, a scripted fake fm on a real unix socket and a fake clock.
+
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const { makeWindow, fakeFm, fakeSource, fakeAppStorage, fakeClock, item, until, turns, cleanup, lineAnswer, REAL } = require('./helpers')
+const { RETRY_MS, SOURCE_BACKOFF_MS, REQUEST_MS, CONTENT_GAP_MS } = require('../dist/lib/engine')
+const { cacheKey } = require('../dist/lib/cache')
+
+test.afterEach(cleanup)
+
+const userText = (body) => {
+  const c = body.messages[1].content
+  return typeof c === 'string' ? c : c.find((x) => x.type === 'text').text
+}
+const titled = (fm) => fm.requests.map((b) => userText(b).split('\n')[0].slice('Title: '.length))
+const gate = () => {
+  let open
+  const p = new Promise((r) => (open = r))
+  return { p, open }
+}
+
+test('no collector, no work: nothing is fetched or asked until snapshot() was called', async () => {
+  const mail = fakeSource('acme.mail', [item('a', 'r1', 10)])
+  const w = makeWindow({ sources: [mail] })
+  await turns(100)
+  await w.clock.advance(10 * 60000)
+  assert.equal(w.processes.spawned.length, 0)
+  assert.equal(mail.contentCalls.length, 0)
+  assert.equal(w.fm.requests.length, 0)
+  await w.collect()
+  await until(() => w.annotations().length === 1, 'the annotation')
+  w.dispose()
+})
+
+test('feeds: items a source held before FM subscribed come from its snapshot()', async () => {
+  const mail = fakeSource('acme.mail', [item('a', 'r1', 10), item('b', 'r1', 20)])
+  const w = makeWindow({ sources: [mail] })
+  await w.collect()
+  await until(() => w.annotations().length === 1, 'the first annotation')
+  await w.clock.advance(CONTENT_GAP_MS)
+  await until(() => w.annotations().length === 2, 'two annotations')
+  assert.deepEqual(w.annotations().map((a) => a.id).sort(), ['a', 'b'])
+  w.dispose()
+})
+
+test('annotation: the whole annotation as Inbox documents it; describe and features; snapshot holds the current set', async () => {
+  const w = makeWindow({ sources: [fakeSource('acme.mail', [item('a', 'r1', 10)])] })
+  assert.deepEqual(await w.annotate.describe(), { label: 'Summary' })
+  assert.deepEqual(await w.annotate.features(), [])
+  await w.collect()
+  await until(() => w.annotations().length === 1)
+  assert.deepEqual(w.annotations()[0], { source: 'acme.mail', id: 'a', rev: 'r1', line: 'Dana asks you to confirm the staging deploy for Friday.', labels: ['needs-reply'] })
+  assert.deepEqual(await w.annotate.snapshot(), { annotations: [w.annotations()[0]] })
+  w.dispose()
+})
+
+test('queue: newest time first, one model request at a time', async () => {
+  const fm = fakeFm()
+  const gates = []
+  fm.chat = () => {
+    const g = gate()
+    gates.push(g)
+    return g.p.then(() => lineAnswer('ok'))
+  }
+  const mail = fakeSource('acme.mail', [item('old', 'r1', 10), item('new', 'r1', 30), item('mid', 'r1', 20)], { features: [] })
+  const w = makeWindow({ fm, sources: [mail] })
+  await w.collect()
+  for (let i = 0; i < 3; i++) {
+    await until(() => gates.length === i + 1, `request ${i + 1}`)
+    await turns(50)
+    assert.equal(fm.inflight, 1)
+    gates[i].open()
+  }
+  await until(() => w.annotations().length === 3)
+  assert.deepEqual(titled(fm), ['Title new', 'Title mid', 'Title old'])
+  assert.equal(fm.maxInflight, 1)
+  w.dispose()
+})
+
+test('within seconds: with an empty queue an item event is annotated with no timer at all', async () => {
+  const mail = fakeSource('acme.mail', [])
+  const w = makeWindow({ sources: [mail] })
+  await w.collect()
+  mail.items.push(item('x', 'r1', 50))
+  w.set.emit('acme.mail', 'item', item('x', 'r1', 50))
+  await until(() => w.annotations().length === 1, 'the annotation')
+  w.dispose()
+})
+
+test('queue: a newer rev replaces the queued one; gone removes queued items and clears annotated ones', async () => {
+  const fm = fakeFm()
+  const g = gate()
+  let n = 0
+  fm.chat = () => (n++ === 0 ? g.p.then(() => lineAnswer('first')) : lineAnswer('later'))
+  const mail = fakeSource('acme.mail', [item('a', 'r1', 30), item('b', 'r1', 20), item('c', 'r1', 10)], { features: [] })
+  const w = makeWindow({ fm, sources: [mail] })
+  await w.collect()
+  await until(() => fm.requests.length === 1)
+  // While "a" is asked: "b" moves to r2 (replaces r1 in the queue), "c" goes.
+  w.set.emit('acme.mail', 'item', item('b', 'r2', 25, { preview: 'Preview of b, r2' }))
+  w.set.emit('acme.mail', 'gone', { ids: ['c'] })
+  await turns(50)
+  g.open()
+  await until(() => w.annotations().length === 2)
+  assert.deepEqual(w.annotations().map((a) => `${a.id}@${a.rev}`), ['a@r1', 'b@r2'])
+  assert.equal(fm.requests.length, 2)
+  assert.match(userText(fm.requests[1]), /Preview of b, r2/)
+  w.set.emit('acme.mail', 'gone', { ids: ['a'] })
+  await until(() => w.events('cleared').length === 1)
+  assert.deepEqual(w.events('cleared')[0], { keys: [{ source: 'acme.mail', id: 'a' }] })
+  w.dispose()
+})
+
+test('sync: ids missing from an ok sync are cleared; a non-ok sync keeps them; a leaving source clears its items', async () => {
+  const mail = fakeSource('acme.mail', [item('a', 'r1', 30), item('b', 'r1', 20)], { features: [] })
+  const w = makeWindow({ sources: [mail] })
+  await w.collect()
+  await until(() => w.annotations().length === 2)
+  w.set.emit('acme.mail', 'sync', { items: [item('a', 'r1', 30)], state: 'error' })
+  await turns(50)
+  assert.equal(w.events('cleared').length, 0)
+  w.set.emit('acme.mail', 'sync', { items: [item('a', 'r1', 30)], state: 'ok' })
+  await until(() => w.events('cleared').length === 1)
+  assert.deepEqual(w.events('cleared')[0].keys, [{ source: 'acme.mail', id: 'b' }])
+  w.set.remove('acme.mail')
+  await until(() => w.events('cleared').length === 2)
+  assert.deepEqual(w.events('cleared')[1].keys, [{ source: 'acme.mail', id: 'a' }])
+  assert.deepEqual(await w.annotate.snapshot(), { annotations: [] })
+  w.dispose()
+})
+
+test('content: with the feature, content(id) is read and its parts sent; without it, title plus preview', async () => {
+  const mail = fakeSource('acme.mail', [item('a', 'r1', 30)])
+  const chat = fakeSource('acme.chat', [item('b', 'r1', 20)], { features: [] })
+  const w = makeWindow({ sources: [mail, chat] })
+  await w.collect()
+  await until(() => w.annotations().length === 2)
+  assert.deepEqual(mail.contentCalls, ['a'])
+  assert.deepEqual(chat.contentCalls, [])
+  assert.match(userText(w.fm.requests[0]), /^Title: Title a\n\n\[Dana, .*\]\nFull text of a$/)
+  assert.equal(userText(w.fm.requests[1]), 'Title: Title b\n\nPreview: Preview of b')
+  const cached = w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a'))
+  assert.equal(cached.basis, 'content')
+  w.dispose()
+})
+
+test('content: a null or wrong-rev answer is retried at 1, 5 and 30 minutes, then title plus preview', async () => {
+  let answers = 0
+  const mail = fakeSource('acme.mail', [item('a', 'r1', 30)], { content: () => (++answers === 1 ? { rev: 'r0', parts: [{ text: 'old' }] } : null) })
+  const w = makeWindow({ sources: [mail] })
+  await w.collect()
+  await until(() => mail.contentCalls.length === 1)
+  for (const [i, ms] of RETRY_MS.entries()) {
+    await w.clock.advance(ms - 1)
+    assert.equal(mail.contentCalls.length, i + 1, `not before ${ms} ms`)
+    await w.clock.advance(1)
+    await until(() => mail.contentCalls.length === i + 2, `retry ${i + 1}`)
+  }
+  await until(() => w.annotations().length === 1, 'the preview line')
+  assert.equal(userText(w.fm.requests[0]), 'Title: Title a\n\nPreview: Preview of a')
+  const cached = w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a'))
+  assert.equal(cached.basis, 'preview')
+  assert.equal(cached.fallback, true)
+  w.dispose()
+})
+
+test('content: nothing to read ({ rev, parts: [] }) makes the line from title + preview at once, with its pictures, no retry', async () => {
+  const GIF = Uint8Array.from(Buffer.from('R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==', 'base64'))
+  const mail = fakeSource('acme.mail', [item('a', 'r1', 30)], { content: () => ({ rev: 'r1', parts: [], images: [{ mime: 'image/gif', bytes: GIF }] }) })
+  const w = makeWindow({ sources: [mail] })
+  await w.collect()
+  await until(() => w.annotations().length === 1)
+  const body = w.fm.requests[0].messages[1].content
+  assert.equal(body[0].text, 'Title: Title a\n\nPreview: Preview of a')
+  assert.equal(body[1].type, 'image_url')
+  const cached = w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a'))
+  assert.equal(cached.basis, 'preview')
+  assert.equal(cached.fallback, true)
+  await w.clock.advance(60 * 60000)
+  assert.deepEqual(mail.contentCalls, ['a'])
+  assert.equal(w.fm.requests.length, 1)
+  assert.equal(JSON.parse((await w.status()).stdout).counters.contentNulls, 0)
+})
+
+test('content: three nulls in a row back the source off 5 minutes, never a tight loop', async () => {
+  const items = Array.from({ length: 5 }, (_, i) => item(`i${i}`, 'r1', 100 - i))
+  const mail = fakeSource('acme.mail', items, { content: () => null })
+  const w = makeWindow({ sources: [mail] })
+  await w.collect()
+  for (let i = 1; i < 3; i++) {
+    await until(() => mail.contentCalls.length === i)
+    await w.clock.advance(CONTENT_GAP_MS)
+  }
+  await until(() => mail.contentCalls.length === 3)
+  await turns(200)
+  // The backoff starts at the third null; the first items' 1-minute retries fall inside it, so nothing more is
+  // asked of the source until it ends.
+  await w.clock.advance(SOURCE_BACKOFF_MS - 1)
+  assert.equal(mail.contentCalls.length, 3)
+  await w.clock.advance(1)
+  await until(() => mail.contentCalls.length > 3, 'asked again after the backoff')
+  assert.equal(w.fm.requests.length, 0)
+  w.dispose()
+})
+
+test('content: calls to one source are spaced 2 s apart, so a 30-a-minute source never answers null', async () => {
+  const items = Array.from({ length: 70 }, (_, i) => item(`i${i}`, 'r1', 1000 - i))
+  let w
+  const calls = []
+  const mail = fakeSource('acme.mail', items, {
+    content: (id) => {
+      const now = w.clock.now()
+      calls.push(now)
+      // The sources' limiter: 30 calls in any 60 s, no queue; past that, null.
+      if (calls.filter((t) => t > now - 60000).length > 30) return null
+      return { rev: 'r1', parts: [{ from: 'Dana', text: `Full text of ${id}` }] }
+    },
+  })
+  const chat = fakeSource('acme.chat', [item('c1', 'r1', 1), item('c2', 'r1', 2)], { features: [] })
+  w = makeWindow({ sources: [mail, chat] })
+  await w.collect()
+  // Preview items of another source do not wait behind the spacing.
+  await until(() => w.annotations().filter((a) => a.source === 'acme.chat').length === 2, 'chat lines')
+  for (let i = 0; i < 80 && w.annotations().length < 72; i++) {
+    await w.clock.advance(CONTENT_GAP_MS)
+    await turns(20)
+  }
+  assert.equal(w.annotations().length, 72)
+  const st = JSON.parse((await w.status()).stdout)
+  assert.equal(st.counters.contentNulls, 0)
+  assert.equal(st.counters.lines.content, 70)
+  for (let i = 1; i < calls.length; i++) assert.ok(calls[i] - calls[i - 1] >= CONTENT_GAP_MS)
+})
+
+test('answer: a guardrail is "no line" for that rev, cached, never asked again (this window or another)', async () => {
+  const fm = fakeFm()
+  fm.chat = () => REAL.guardrail
+  const storage = fakeAppStorage()
+  const mail = () => fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })
+  const w = makeWindow({ fm, appStorage: storage, sources: [mail()] })
+  await w.collect()
+  await until(() => storage.map.has(cacheKey('acme.mail', 'a')))
+  assert.equal(storage.map.get(cacheKey('acme.mail', 'a')).line, null)
+  w.set.emit('acme.mail', 'item', item('a', 'r1', 31))
+  await w.clock.advance(60 * 60000)
+  assert.equal(fm.requests.length, 1)
+  assert.equal(w.annotations().length, 0)
+  const w2 = makeWindow({ appStorage: storage, sources: [mail()] })
+  await w2.collect()
+  await turns(200)
+  assert.equal(w2.fm.requests.length, 0)
+  assert.equal(JSON.parse((await w.status()).stdout).counters.noLine.guardrail, 1)
+  w.dispose()
+  w2.dispose()
+})
+
+test('answer: an overflow is asked once more with half the text, then "no line"', async () => {
+  const fm = fakeFm()
+  fm.chat = () => REAL.overflow
+  const long = Array.from({ length: 30 }, (_, i) => ({ from: `P${i}`, text: 'z'.repeat(1000) }))
+  const mail = fakeSource('acme.mail', [item('a', 'r1', 30)], { content: () => ({ rev: 'r1', parts: long }) })
+  const w = makeWindow({ fm, sources: [mail] })
+  await w.collect()
+  await until(() => fm.requests.length === 2)
+  await turns(100)
+  assert.ok(userText(fm.requests[1]).length < userText(fm.requests[0]).length * 0.6)
+  await w.clock.advance(60 * 60000)
+  assert.equal(fm.requests.length, 2)
+  const st = JSON.parse((await w.status()).stdout)
+  assert.equal(st.counters.noLine.overflow, 1)
+  assert.equal(st.counters.overflowRetries, 1)
+  w.dispose()
+})
+
+test('answer: an unknown 500 or a 400 is retried later, never cached as "no line"; the last error is ours', async () => {
+  const fm = fakeFm()
+  let n = 0
+  fm.chat = () => (++n === 1 ? { status: 500, json: { error: { type: 'server_error', message: 'Item text could leak here' } } } : lineAnswer('fine'))
+  const w = makeWindow({ fm, sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
+  await w.collect()
+  await until(() => fm.requests.length === 1)
+  await turns(50)
+  assert.equal(w.ctx.appStorage.map.has(cacheKey('acme.mail', 'a')), false)
+  const st = (await w.status(false)).stdout
+  assert.match(st, /last error: http 500 at /)
+  assert.doesNotMatch(st, /leak/)
+  await w.clock.advance(RETRY_MS[0])
+  await until(() => w.annotations().length === 1)
+  w.dispose()
+})
+
+test('slowness: a request with no answer in 60 s is given up and retried', async () => {
+  const fm = fakeFm()
+  let n = 0
+  fm.chat = () => (++n === 1 ? { hang: true } : lineAnswer('fine'))
+  const w = makeWindow({ fm, sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
+  await w.collect()
+  await until(() => fm.requests.length === 1)
+  await w.clock.advance(REQUEST_MS)
+  assert.match((await w.status(false)).stdout, /last error: timeout/)
+  await w.clock.advance(RETRY_MS[0])
+  await until(() => w.annotations().length === 1)
+  w.dispose()
+})
+
+test('socket: a request cut on the socket twice while /health answers is retried with the backoff, not in a loop', async () => {
+  const fm = fakeFm()
+  let n = 0
+  const w = makeWindow({ fm, sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
+  fm.chat = () => {
+    n++
+    if (n <= 2) {
+      // Cut the connection: the plugin sees a socket error, the health check still answers.
+      return { cut: true }
+    }
+    return lineAnswer('fine')
+  }
+  await w.collect()
+  await until(() => n === 2, 'two cut requests')
+  await turns(200)
+  assert.equal(n, 2, 'no third request before the backoff')
+  await w.clock.advance(RETRY_MS[0])
+  await until(() => w.annotations().length === 1)
+  w.dispose()
+})
+
+test('armed: after a reload with no second snapshot() call, FM starts, syncs its set and annotates', async () => {
+  const appStorage = fakeAppStorage()
+  const storage = fakeAppStorage()
+  const items = [item('a', 'r1', 30)]
+  const w1 = makeWindow({ appStorage, storage, sources: [fakeSource('acme.mail', items, { features: [] })] })
+  await w1.collect()
+  await until(() => w1.annotations().length === 1)
+  assert.equal(storage.map.get('armed'), true)
+  w1.dispose()
+  // The reloaded instance: same project storage, same cache, and nobody calls snapshot().
+  const mail = fakeSource('acme.mail', items, { features: [] })
+  const w2 = makeWindow({ appStorage, storage, sources: [mail] })
+  await w2.waitReady()
+  await until(() => w2.events('sync').length === 1, 'the full sync')
+  assert.deepEqual(w2.events('sync')[0].annotations.map((a) => a.id), ['a'])
+  assert.equal(w2.fm.requests.length, 0, 'from the cache')
+  mail.items.push(item('b', 'r1', 40))
+  w2.set.emit('acme.mail', 'item', item('b', 'r1', 40))
+  await until(() => w2.annotations().length === 1, 'a new item annotated')
+  // A project where no collector ever asked stays idle.
+  const w3 = makeWindow({ appStorage, sources: [fakeSource('acme.mail', items, { features: [] })] })
+  await turns(200)
+  assert.equal(w3.processes.spawned.length, 0)
+  assert.equal(w3.events('sync').length, 0)
+})
+
+test('stale: an answer for a rev that moved on during the request is cached, not emitted', async () => {
+  const fm = fakeFm()
+  const g = gate()
+  let n = 0
+  fm.chat = () => (n++ === 0 ? g.p.then(() => lineAnswer('old line')) : lineAnswer('new line'))
+  const w = makeWindow({ fm, sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
+  await w.collect()
+  await until(() => fm.requests.length === 1)
+  w.set.emit('acme.mail', 'item', item('a', 'r2', 40))
+  await turns(20)
+  g.open()
+  await until(() => w.annotations().length === 1)
+  assert.deepEqual(w.annotations().map((a) => `${a.rev} ${a.line}`), ['r2 new line'])
+  w.dispose()
+})
+
+test('cache: a window started later asks nothing for cached revs; snapshot holds only its own feed items', async () => {
+  const storage = fakeAppStorage()
+  const w1 = makeWindow({ appStorage: storage, sources: [fakeSource('acme.mail', [item('a', 'r1', 30), item('b', 'r1', 20)], { features: [] })] })
+  await w1.collect()
+  await until(() => w1.annotations().length === 2)
+  // Another project's window: one item in common, one of its own.
+  const w2 = makeWindow({ appStorage: storage, sources: [fakeSource('acme.mail', [item('a', 'r1', 30), item('z', 'r1', 5)], { features: [] })] })
+  await w2.collect()
+  await until(() => w2.annotations().length === 2)
+  assert.equal(w2.fm.requests.length, 1, 'only z is asked')
+  assert.deepEqual((await w2.annotate.snapshot()).annotations.map((a) => a.id).sort(), ['a', 'z'])
+  assert.equal(JSON.parse((await w2.status()).stdout).counters.cacheHits, 1)
+  w1.dispose()
+  w2.dispose()
+})
+
+test('cache: two windows started together ask no item twice (claims)', async () => {
+  const storage = fakeAppStorage()
+  const clock = fakeClock()
+  const items = Array.from({ length: 6 }, (_, i) => item(`i${i}`, 'r1', 100 - i))
+  const mk = () => makeWindow({ clock, appStorage: storage, sources: [fakeSource('acme.mail', items, { features: [] })] })
+  const w1 = mk()
+  const w2 = mk()
+  await Promise.all([w1.collect(), w2.collect()])
+  for (let i = 0; i < 10 && (w1.annotations().length < 6 || w2.annotations().length < 6); i++) {
+    await until(() => w1.annotations().length === 6 && w2.annotations().length === 6, 'both windows', 3000).catch(() => {})
+    await clock.advance(15000)
+  }
+  assert.equal(w1.annotations().length, 6)
+  assert.equal(w2.annotations().length, 6)
+  const asked = [...titled(w1.fm), ...titled(w2.fm)].sort()
+  assert.deepEqual(asked, items.map((i) => i.title).sort(), 'each item asked once in all')
+  assert.equal([...storage.map.keys()].filter((k) => k.startsWith('cl:')).length, 0, 'claims released')
+  w1.dispose()
+  w2.dispose()
+})
+
+test('paused: a sync with nothing, no requests; unpaused, the lines again and the queue resumes', async () => {
+  const mail = fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })
+  const w = makeWindow({ sources: [mail] })
+  await w.collect()
+  await until(() => w.annotations().length === 1)
+  w.ctx.setPaused(true)
+  assert.deepEqual(w.events('sync').at(-1), { annotations: [] })
+  assert.deepEqual(await w.annotate.snapshot(), { annotations: [] })
+  w.set.emit('acme.mail', 'item', item('b', 'r1', 40))
+  await turns(100)
+  await w.clock.advance(60 * 60000)
+  assert.equal(w.fm.requests.length, 1)
+  w.ctx.setPaused(false)
+  assert.deepEqual(w.events('sync').at(-1).annotations.map((a) => a.id), ['a'])
+  await until(() => w.annotations().length === 2)
+  assert.equal(w.annotations()[1].id, 'b')
+  w.dispose()
+})
+
+test('share setting: content lines are cleared when the source stops sharing and redone from the preview; a preview line is redone once it shares', async () => {
+  const mail = fakeSource('acme.mail', [item('a', 'r1', 30)])
+  const w = makeWindow({ sources: [mail] })
+  await w.collect()
+  await until(() => w.annotations().length === 1)
+  mail.features = []
+  w.set.emit('acme.mail', 'sync', { items: mail.items, state: 'ok' })
+  await until(() => w.events('cleared').length === 1, 'cleared')
+  await until(() => w.annotations().length === 2, 'the preview line')
+  assert.equal(userText(w.fm.requests[1]), 'Title: Title a\n\nPreview: Preview of a')
+  assert.equal(w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a')).basis, 'preview')
+  mail.features = ['content']
+  w.set.emit('acme.mail', 'sync', { items: mail.items, state: 'ok' })
+  await w.clock.advance(CONTENT_GAP_MS)
+  await until(() => w.annotations().length === 3, 'the content line again')
+  assert.equal(w.events('cleared').length, 1, 'the preview line stays until the content one comes')
+  assert.deepEqual(mail.contentCalls, ['a', 'a'])
+  w.dispose()
+})
+
+test('logs: counts and states only, never item text or a line', async () => {
+  const secret = 'Quarterly numbers SECRET-42'
+  const mail = fakeSource('acme.mail', [item('a', 'r1', 30, { title: secret, preview: secret })], { content: () => ({ rev: 'r1', parts: [{ text: secret }] }) })
+  const fm = fakeFm()
+  let n = 0
+  fm.chat = () => (++n === 1 ? { status: 500, json: { error: { message: secret } } } : lineAnswer(`${secret} line`))
+  const w = makeWindow({ fm, sources: [mail] })
+  await w.collect()
+  await until(() => fm.requests.length === 1)
+  await w.clock.advance(RETRY_MS[0])
+  await until(() => w.annotations().length === 1)
+  await w.clock.advance(1)
+  const all = [...w.ctx.lines, (await w.status(false)).stdout, (await w.status()).stdout].join('\n')
+  assert.doesNotMatch(all, /SECRET-42/)
+  w.dispose()
+})

@@ -373,8 +373,12 @@ function createEngine(deps) {
         }
         noteError('socket')
         deps.serve.trouble()
-        return { kind: 'later' }
+        // The server's trouble waits for ready; but /health answering while this request keeps failing on the
+        // socket would loop, so the second failure in a row counts against the item like any error.
+        q.socketFails = (q.socketFails || 0) + 1
+        return q.socketFails >= 2 ? { kind: 'retry' } : { kind: 'later' }
       }
+      q.socketFails = 0
       const a = answerOf(res.status, res.json)
       if (a.kind === 'overflow') {
         if (factor === 1) {

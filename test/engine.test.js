@@ -251,6 +251,27 @@ test('slowness: a request with no answer in 60 s is given up and retried', async
   w.dispose()
 })
 
+test('socket: a request cut on the socket twice while /health answers is retried with the backoff, not in a loop', async () => {
+  const fm = fakeFm()
+  let n = 0
+  const w = makeWindow({ fm, sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
+  fm.chat = () => {
+    n++
+    if (n <= 2) {
+      // Cut the connection: the plugin sees a socket error, the health check still answers.
+      return { cut: true }
+    }
+    return lineAnswer('fine')
+  }
+  await w.collect()
+  await until(() => n === 2, 'two cut requests')
+  await turns(200)
+  assert.equal(n, 2, 'no third request before the backoff')
+  await w.clock.advance(RETRY_MS[0])
+  await until(() => w.annotations().length === 1)
+  w.dispose()
+})
+
 test('stale: an answer for a rev that moved on during the request is cached, not emitted (A36)', async () => {
   const fm = fakeFm()
   const g = gate()

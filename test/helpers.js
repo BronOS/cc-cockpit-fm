@@ -126,6 +126,7 @@ function fakeFm() {
       req.on('end', () => {
         if (exited) return
         const send = (a) => {
+          if (a && a.cut) return req.socket.destroy()
           if (!a || a.hang) return
           res.writeHead(a.status, { 'content-type': 'application/json' })
           res.end(JSON.stringify(a.json))

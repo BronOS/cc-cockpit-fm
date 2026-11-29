@@ -179,6 +179,8 @@ function createServe(opts) {
   function onExit(child, dir, exit) {
     removeDir(dir)
     if (s.child !== child) return
+    // A child killed because a request timed out keeps that reason through its exit (read before it is cleared).
+    const why = s.retiring === child ? 'restarting: a request timed out' : 'restarting'
     s.retiring = null
     const upFor = clock.now() - s.spawnedAt
     Object.assign(s, { child: null, dir: null, socket: null, lastExit: { code: exit && exit.code, signal: exit && exit.signal } })
@@ -189,7 +191,7 @@ function createServe(opts) {
     }
     s.restarts++
     s.backoff = upFor >= T.resetAfter || s.backoff === 0 ? T.restartMin : Math.min(s.backoff * 2, T.restartMax)
-    set('starting', 'restarting')
+    set('starting', why)
     later(s.backoff, spawn)
   }
 

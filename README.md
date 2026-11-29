@@ -26,10 +26,15 @@ Plain JavaScript, no build step. `npm test` runs the unit tests (node:test, no d
 - **One `fm serve --socket` child per window** (`ctx.processes`, argv only), on a unix socket in a private 0700
   folder under `$TMPDIR` (or `/tmp` when that path would pass macOS's 104-byte cap). Never a TCP port: fm serve
   has no sign-in. Ready once `GET /health` reports the `system` model available (every 2 s for 30 s after a
-  start, then every 5 minutes). A child that exits restarts after 2 s, doubling to 5 minutes.
-- **No Inbox, no work**: nothing starts until a collector calls `snapshot()` of `inbox-annotate`. That first call
-  is remembered in the project's storage ("armed"), so after a reload FM starts at once and sends Inbox a full
-  `sync` (the app may merge a reload's leave and join, and Inbox then never asks the new instance).
+  start, then every 5 minutes; after a failed check the next one comes 2 s later). A child that exits restarts
+  after 2 s, doubling to 5 minutes; one that answered before and then fails 3 checks in a row (wedged) is killed
+  and restarted the same way, and a chat request that times out brings a check at once. Socket folders of
+  windows that are gone are swept at start: real folders owned by you only, never a link or another user's.
+- **No Inbox, no work**: nothing starts until a collector calls `snapshot()` of `inbox-annotate`. That call is
+  remembered in the project's storage ("armed") as 3 lives, so after a reload FM starts at once and sends Inbox a
+  full `sync` (the app may merge a reload's leave and join, and Inbox then never asks the new instance). Each start
+  without a `snapshot()` uses a life; with none left FM waits for a `snapshot()` again, so a project whose Inbox
+  is gone stops reading full items after 3 starts.
 - **The queue**: every source's items (its `snapshot()` on join, then `item`, `gone`, `sync`), newest first, one
   model request at a time. A newer rev replaces a queued one; `gone`, an item missing from an ok `sync` and a
   source leaving clear the line.
@@ -38,12 +43,16 @@ Plain JavaScript, no build step. `npm test` runs the unit tests (node:test, no d
   at 2 characters a token (measured: English 5, Russian 3.1, links and hex 1.7): the thread's opening (at most a
   quarter), then the newest messages, the newest one whole. A context overflow is asked once more with half the
   text.
-- **The answer**: the line cut to 200 characters and one line; `needsReply: true` adds the label `needs-reply`
-  (usable in Inbox rules). A guardrail, a refusal, an empty or unreadable answer is "no line" for that rev and never
-  asked again. Other errors are retried at 1, 5 and 30 minutes; content that keeps failing falls back to title and
-  preview. A source with nothing to read (`parts: []`) gets its line from title + preview at once. `content` calls
-  to one source are spaced 2 s apart (the sources allow 30 a minute). Pictures are checked at both ends (a
-  truncated one is dropped alone).
+- **The answer**: the line cut to 200 characters and one line, with zero-width and direction characters taken
+  out; `needsReply: true` adds the label `needs-reply` (usable in Inbox rules). A guardrail, a refusal, an empty
+  answer or unreadable message content is "no line" for that rev and never asked again. Other errors (a 200 with no
+  usable choice, an answer over 1 MiB included) are retried at 1, 5 and 30 minutes; content that keeps failing
+  falls back to title and preview. Paused is checked right before every request.
+- **Content**: each part is cut to 10,000 characters, then the thread to 50,000 (the oldest parts go, never the
+  first or the newest). A source with nothing to read (`parts: []`) gets its line from title + preview at once;
+  with pictures that line still counts as content (the model saw them), so turning the source's sharing off
+  clears it like any content line. `content` calls to one source are spaced 2 s apart (the sources allow 30 a
+  minute). Pictures are checked at both ends (a truncated one is dropped alone).
 - **The cache** is app-wide (`ctx.appStorage`): a line per (source, id) with the rev it was made for, the newest
   5,000 kept. A second window uses it without asking the model, and windows claim an item before asking so two
   windows do not ask for the same one; a lost race costs one duplicate request, never a wrong line.
@@ -64,12 +73,12 @@ Status is this window's, from memory: it never waits on the model.
 
 | Key | Meaning |
 |---|---|
-| `model.state` | `idle` (no collector has asked: no Inbox in this window), `starting` (spawned or restarting, not yet answering), `ready`, `notReady` (fm serve answers but the model is not available), `license` (fm exited 69: run `sudo fm license`), `noFm` (`fm` cannot run here), `noProcesses` (an app without `ctx.processes`), `error` (no socket folder could be made) |
-| `model.reason` | why, one line, or null: macOS's reason from `/health` (`assetIsNotReady`), `restarting`, `no socket`, `not answering` |
+| `model.state` | `idle` (no collector has asked: no Inbox in this window), `starting` (spawned or restarting, not yet answering), `ready`, `notReady` (fm serve answers but the model is not available), `license` (fm exited 69: run `sudo fm license`), `noFm` (`fm` cannot run here), `noProcesses` (an app without `ctx.processes`), `error` (no socket folder could be made, or the host refused the spawn for another reason: tried again in 5 minutes) |
+| `model.reason` | why, one line, or null: macOS's reason from `/health` (`assetIsNotReady`), `restarting`, `no socket`, `not answering` (a check failed; three in a row restart a child that answered before), `this plugin runs too many processes`, `the host refused to start fm serve` |
 | `model.pid` | the `fm serve` child's pid, or null when none runs |
 | `model.restarts` | restarts after an exit since this window started |
 | `paused` | the Paused setting |
-| `collected` | a collector called `snapshot()`, or FM started armed (a collector asked in this project before) |
+| `collected` | a collector called `snapshot()`, or FM started armed (a collector asked in this project lately) |
 | `items` | items this window's feeds hold |
 | `annotations` | lines this window shows now (current rev, a fitting basis) |
 | `queue` | items waiting for a cache read or a model request |
@@ -81,7 +90,7 @@ Status is this window's, from memory: it never waits on the model.
 | `counters.contentNulls` | `content` calls that gave nothing usable (null, a failure, a wrong rev) |
 | `counters.overflowRetries` | requests asked again with half the text |
 | `counters.claimsLost` | items another window was already asking for |
-| `lastError` | null, or `{ category, code, at }`: `category` is `socket`, `timeout`, `http` (with `code`, the HTTP status), `content`, `contentTimeout`, `cache` or `internal`; `at` in ms. Never fm's own text |
+| `lastError` | null, or `{ category, code, at }`: `category` is `socket`, `timeout`, `http` (with `code`, the HTTP status; 200 for an answer with no usable choice), `tooBig` (an answer over 1 MiB), `content`, `contentTimeout`, `cache` or `internal`; `at` in ms. Never fm's own text |
 
 Counters count since this window's FM started.
 
@@ -89,7 +98,19 @@ Counters count since this window's FM started.
 
 Item text, pictures and lines go only to the local model through the socket and into the app-wide cache (lines,
 not item text). Logs and `ccc fm status` carry counts, states and error categories, never item text, a line, a
-picture or the model's own error text.
+picture or the model's own error text. A failed call of another plugin is logged as a fixed word ("failed",
+"timed out"), never its message, and the reason `/health` gives is shown in `ccc fm status` only, never logged.
+
+## Known limits
+
+- **A SIGKILLed window can leave `fm serve` running.** The child leads its own process group, and the host kills
+  the group when FM stops, when the host stops and when it crashes (its exit handler), but nothing runs on a
+  SIGKILL of the host. `ctx.processes` notes that such a child gets EOF on stdin; `fm serve` does not stop on it
+  (FM closes its stdin at once anyway, for the license prompt). The next start's sweep removes the orphan's
+  socket folder, so nobody can reach it, but not the process: `pkill -f 'fm serve --socket'` ends it. Read from
+  the host's code (`src/host/shutdown.ts`), not run.
+- **`/health` answering while chat requests hang**: each request times out after 60 s and the item is retried
+  at 1, 5 and 30 minutes, but the child is not restarted (its health checks pass).
 
 ## Tests
 

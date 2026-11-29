@@ -455,7 +455,7 @@ function createEngine(deps) {
         return q.socketFails >= 2 ? { kind: 'retry' } : { kind: 'later' }
       }
       q.socketFails = 0
-      // The model wrote placeholders for non-Latin sender names (lib/prompt.js): the real names go back in before
+      // The model read non-Latin sender names in Latin letters or as placeholders (lib/prompt.js): the real names go back in before
       // the line is cut.
       const a = answerOf(res.status, res.json, (raw) => restoreNames(raw, input))
       if (a.kind === 'overflow') {

@@ -15,19 +15,88 @@ const FIRST_SHARE = 0.25 // the item's opening gets at most a quarter of the tex
 const LINE_MAX = 200 // Annotation.line (Inbox's annotate contract)
 const TITLE_MAX = 300 // FeedItem.title's cap
 
-// Sender names with letters outside the Latin script go to the model as "Sender A", "Sender B"... and come back
-// in the line. Measured on fm serve (macOS 27.2.1): a request whose model must write a Cyrillic or Greek
-// sender's name at the start of its line under the JSON schema never answers (Latin, accented Latin and Chinese
-// names answer in about 1 s; without the schema or without "starting with the sender's name" it answers too),
-// and the server stays wedged for every later request until it is restarted. The model writes the placeholder
-// like any Latin name. Every non-Latin name is replaced, not only those two scripts: nobody measured the rest.
+// Sender names in Cyrillic or Greek go to the model in Latin letters by a fixed table (Олег -> Oleg, Дмитрий Орлов
+// -> Dmitrii Orlov, Νίκος -> Nikos), and each transliterated word is put back in the line. Measured on fm serve
+// (macOS 27.2.1): asked to start its line with a Cyrillic or Greek name under the JSON schema, the model never answers,
+// and the server stays wedged for every later request until it is restarted; a Latin name answers in about 1 s.
+// Per word, because the model shortens names: a placeholder "Sender A" came back as "A", and "Dmitrii Orlov" may come
+// back as "Dmitrii". A word that is not put back stays readable Latin.
+// Names in other scripts go as "Sender A", "Sender B"... Measured raw: Georgian and Devanagari hang the same way;
+// Chinese, Japanese, Thai answer with the name as written; Arabic, Hebrew, Korean, Armenian answer with the model's own
+// Latin form (the Armenian one a different name), so no table here covers them.
 const NON_LATIN_LETTER = /[^\P{L}\p{Script=Latin}]/u
+// A letter outside Latin, Cyrillic and Greek: the name gets a placeholder.
+const UNTABLED_LETTER = /[^\P{L}\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}]/u
+const CYRILLIC_OR_GREEK = /[\p{Script=Cyrillic}\p{Script=Greek}]/u
 const placeholder = (i) => 'Sender ' + (i < 26 ? String.fromCharCode(65 + i) : 'Z' + i)
 
+// Lower-case base letters (accents and the breve of й are taken off first, by NFD). Russian, Ukrainian,
+// Belarusian, Serbian, Macedonian and Kazakh letters, roughly as in passports; Greek as in ELOT 743, simplified.
+const TABLE = Object.freeze({
+  а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ж: 'zh', з: 'z', и: 'i', к: 'k', л: 'l', м: 'm', н: 'n',
+  о: 'o', п: 'p', р: 'r', с: 's', т: 't', у: 'u', ф: 'f', х: 'kh', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'shch', ъ: '',
+  ы: 'y', ь: '', э: 'e', ю: 'iu', я: 'ia', є: 'ie', і: 'i', ґ: 'g', ђ: 'dj', ј: 'j', љ: 'lj', њ: 'nj', ћ: 'c',
+  џ: 'dz', ѕ: 'dz', ә: 'a', ғ: 'gh', қ: 'q', ң: 'ng', ө: 'o', ұ: 'u', ү: 'u', һ: 'h',
+  α: 'a', β: 'v', γ: 'g', δ: 'd', ε: 'e', ζ: 'z', η: 'i', θ: 'th', ι: 'i', κ: 'k', λ: 'l', μ: 'm', ν: 'n',
+  ξ: 'x', ο: 'o', π: 'p', ρ: 'r', σ: 's', ς: 's', τ: 't', υ: 'y', φ: 'f', χ: 'ch', ψ: 'ps', ω: 'o',
+})
+const GREEK_PAIRS = Object.freeze({ ου: 'ou', αυ: 'av', ευ: 'ev', γγ: 'ng' })
+
+/** One word in Latin letters by the table; Latin letters and other characters pass, an unknown letter is left out. */
+function transliterate(word) {
+  const base = String(word).normalize('NFD').replace(/\p{M}/gu, '')
+  let out = ''
+  for (let i = 0; i < base.length; ) {
+    const ch = base[i]
+    const lo = ch.toLowerCase()
+    const pair = lo + (base[i + 1] || '').toLowerCase()
+    let t
+    let n = 1
+    if (Object.hasOwn(GREEK_PAIRS, pair)) {
+      t = GREEK_PAIRS[pair]
+      n = 2
+    } else if (Object.hasOwn(TABLE, lo)) t = TABLE[lo]
+    else t = CYRILLIC_OR_GREEK.test(ch) ? '' : ch
+    out += ch !== lo && t ? t[0].toUpperCase() + t.slice(1) : t
+    i += n
+  }
+  // An all-capitals word stays all capitals (ЖУК -> ZHUK, not ZhUK).
+  const w = String(word)
+  if (w.length > 1 && w === w.toUpperCase() && w !== w.toLowerCase()) out = out.toUpperCase()
+  return out
+}
+
+/** A Cyrillic or Greek name: its Latin form and [Latin word, original word] for each word (and hyphen part). */
+function transliterateName(name) {
+  const words = []
+  const sent = name
+    .split(/(\s+)/)
+    .map((w) => {
+      if (!CYRILLIC_OR_GREEK.test(w)) return w
+      const t = transliterate(w)
+      if (t) words.push([t, w])
+      const parts = w.split('-')
+      if (parts.length > 1) for (const p of parts) if (CYRILLIC_OR_GREEK.test(p) && transliterate(p)) words.push([transliterate(p), p])
+      return t
+    })
+    .join('')
+    .trim()
+  return { sent, words }
+}
+
+/** The item's own text and names as it holds them: a form found here is someone else's, never restored. */
+function itemText(input) {
+  const parts = Array.isArray(input.parts) && input.parts.length > 0 ? input.parts : null
+  const texts = [input.title, input.preview, input.from]
+  if (parts) for (const p of parts) texts.push(p.text, p.from)
+  return texts.filter((s) => typeof s === 'string').join('\n')
+}
+
 /**
- * real name -> placeholder for the senders of `input` that need one. A placeholder never occurs anywhere in the
- * item's text or names (a real sender called "Sender A", or mail text naming one, would be rewritten on the way
- * back). The same input always gives the same map, so the request and the restore agree.
+ * real name -> the form the model reads, for the senders of `input` that need one: Latin letters for a Cyrillic
+ * or Greek name, a placeholder for another script. A placeholder never occurs anywhere in the item's text or names (a
+ * real sender called "Sender A", or mail text naming one, would be rewritten on the way back). The same input always
+ * gives the same map, so the request and the restore agree.
  */
 function senderNames(input) {
   const names = new Map()
@@ -39,11 +108,14 @@ function senderNames(input) {
   if (parts) for (const p of parts) add(p.from)
   else add(input.from)
   if (reals.length === 0) return names
-  const texts = [input.title, input.preview, input.from]
-  if (parts) for (const p of parts) texts.push(p.text, p.from)
-  const hay = texts.filter((s) => typeof s === 'string').join('\n')
+  const hay = itemText(input)
   let i = 0
   for (const real of reals) {
+    const latin = UNTABLED_LETTER.test(real) ? '' : transliterateName(real).sent
+    if (latin) {
+      names.set(real, latin)
+      continue
+    }
     let ph
     do ph = placeholder(i++)
     while (hay.includes(ph))
@@ -55,19 +127,34 @@ function senderNames(input) {
 const escapeRe = (s) => s.replace(/[.*+?^$()|[\]\\{}]/g, '\\$&')
 
 /**
- * The model's line with each placeholder put back to the real name: whole tokens only (not inside a longer word),
- * in one pass over the line (a real name that contains a placeholder is never rewritten again). Not cut: the
- * caller cuts after, so a name near the end is never left as a cut placeholder.
+ * The model's line with the real names put back: each placeholder and each transliterated full name, and each
+ * transliterated word (a shortened name, a surname) unless two different words share it or the item already holds it
+ * (another person's Latin name: then only the full name comes back). Whole tokens only (not inside a longer word), in
+ * one pass over the line (a real name that contains a form is never rewritten again). Not cut: the caller cleans
+ * before and cuts after, so a name split by odd spacing or near the end still comes back.
  */
 function restoreNames(line, input) {
   if (typeof line !== 'string') return line
   const names = senderNames(input)
   if (names.size === 0) return line
-  const back = new Map([...names].map(([real, ph]) => [ph, real]))
-  const alts = [...back.keys()].sort((a, b) => b.length - a.length).map(escapeRe).join('|')
   // A word character next to it (a letter, digit, combining mark or underscore) makes it part of a longer word.
-  const re = new RegExp('(?<![\\p{L}\\p{N}\\p{M}_])(?:' + alts + ')(?![\\p{L}\\p{N}\\p{M}_])', 'gu')
-  return line.replace(re, (m) => back.get(m))
+  const token = (alts) => new RegExp('(?<![\\p{L}\\p{N}\\p{M}_])(?:' + alts + ')(?![\\p{L}\\p{N}\\p{M}_])', 'gu')
+  const hay = itemText(input)
+  const back = new Map()
+  const shared = new Set()
+  const offer = (form, real, whole) => {
+    if (!form) return
+    if (back.has(form) && back.get(form) !== real) shared.add(form)
+    else if (whole || !token(escapeRe(form)).test(hay)) back.set(form, real)
+  }
+  // Full names first. A placeholder is absent from the item by choice; a Latin full name the item already holds
+  // belongs to someone else too (a sender "Oleg" beside "Олег"), so it stays Latin.
+  for (const [real, sent] of names) offer(sent, real, UNTABLED_LETTER.test(real))
+  for (const [real] of names) if (!UNTABLED_LETTER.test(real)) for (const [w, o] of transliterateName(real).words) offer(w, o, false)
+  for (const form of shared) back.delete(form)
+  if (back.size === 0) return line
+  const alts = [...back.keys()].sort((a, b) => b.length - a.length).map(escapeRe).join('|')
+  return line.replace(token(alts), (m) => back.get(m))
 }
 
 // The one place the model's instructions live.
@@ -243,4 +330,4 @@ function answerOf(status, body, restore) {
   return { kind: 'retry', code: status }
 }
 
-module.exports = { BUDGET_CHARS, IMAGE_CHARS, INSTRUCTIONS, SCHEMA, ERROR_TEXTS, LINE_MAX, textBudget, cutParts, renderPart, requestBody, lineOf, answerOf, senderNames, restoreNames }
+module.exports = { BUDGET_CHARS, IMAGE_CHARS, INSTRUCTIONS, SCHEMA, ERROR_TEXTS, LINE_MAX, textBudget, cutParts, renderPart, requestBody, lineOf, answerOf, senderNames, restoreNames, transliterate }

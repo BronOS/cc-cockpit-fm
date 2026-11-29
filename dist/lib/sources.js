@@ -6,8 +6,9 @@
 // "Let other plugins read full items" setting changes, and nothing else announces a change of `features()`);
 // `features()` answers are numbered and one that a later call superseded is dropped (an old "content" landing
 // after a newer "none" would bring a content line back). Hardened like Inbox's: a failure of another plugin is
-// logged as a fixed word, never its message (it can carry mail text); events are checked before they are
-// buffered and only the newest `sync` is held; a buffer overflow asks the snapshot again once at once, then
+// logged as a fixed word, never its message or name (either can carry mail text), and a method that throws at
+// once counts as a rejection; events are checked before they are buffered, and at most one ok and one non-ok
+// `sync` are held (an ok one replaces what came before, a non-ok one only an older non-ok one); a buffer overflow asks the snapshot again once at once, then
 // only after a minute.
 // The source store (design-v2 "How it rides on the services mechanism"): one record per `inbox-feed`
 // provider, kept in line with the provider set and the `item` / `gone` / `sync` events they emit.
@@ -64,7 +65,7 @@ function createSources(set, opts = {}) {
     try {
       onChange(pluginId)
     } catch (e) {
-      log.warn(`sources: change callback failed (${(e && e.name) || 'Error'})`)
+      log.warn('sources: change callback failed')
     }
   }
 
@@ -98,14 +99,17 @@ function createSources(set, opts = {}) {
   }
 
   const live = (r) => !disposed && sources.get(r.pluginId) === r
+  // A provider's method called so that throwing at once is a rejection like any other: never an exception out of
+  // join() or start(), whose catch would log it.
+  const call = (fn) => Promise.resolve().then(fn)
 
   /** describe + features once per instance; a failure keeps the fallback and is asked again next snapshot. */
   function describeRecord(r) {
     if (r.described || r.describing) return r.describing || Promise.resolve()
     const seq = ++r.featuresSeq
     r.describing = Promise.all([
-      wt(r.handle.describe(), callMs, `${r.pluginId} describe`),
-      wt(r.handle.features(), callMs, `${r.pluginId} features`).catch(() => []),
+      wt(call(() => r.handle.describe()), callMs, `${r.pluginId} describe`),
+      wt(call(() => r.handle.features()), callMs, `${r.pluginId} features`).catch(() => []),
     ]).then(
       ([d, f]) => {
         r.describing = null
@@ -130,7 +134,7 @@ function createSources(set, opts = {}) {
   function refreshFeatures(r) {
     const seq = ++r.featuresSeq
     Promise.resolve()
-      .then(() => wt(r.handle.features(), callMs, `${r.pluginId} features`))
+      .then(() => wt(call(() => r.handle.features()), callMs, `${r.pluginId} features`))
       .then(
         (f) => {
           if (!live(r) || seq !== r.featuresSeq) return
@@ -217,7 +221,7 @@ function createSources(set, opts = {}) {
       let answer
       let failed = null
       try {
-        answer = syncOf(await wt(r.handle.snapshot(), callMs, `${pluginId} snapshot`))
+        answer = syncOf(await wt(call(() => r.handle.snapshot()), callMs, `${pluginId} snapshot`))
       } catch (e) {
         failed = e
       }
@@ -264,9 +268,14 @@ function createSources(set, opts = {}) {
     const rec = checkEvent(event, data)
     if (r.buffer) {
       if (event === 'sync') {
-        // Only the newest sync is held: an ok one is the whole list, so nothing before it matters; a non-ok one
-        // replaces any older sync held.
-        r.buffer = rec.state === 'ok' ? [] : r.buffer.filter((b) => b.event !== 'sync')
+        // An ok sync is the whole list, so nothing held before it matters. A non-ok one only adds and updates, so the
+        // ok replacement and the updates before it stay; it replaces an older non-ok sync held after that ok one
+        // (the newer last-known list). So at most one ok and one non-ok sync are held.
+        if (rec.state === 'ok') r.buffer = []
+        else {
+          const lastOk = r.buffer.findLastIndex((b) => b.event === 'sync' && b.rec.state === 'ok')
+          r.buffer = r.buffer.filter((b, i) => !(b.event === 'sync' && i > lastOk))
+        }
       }
       if (r.buffer.length >= MAX_BUFFER) {
         r.buffer = []
@@ -284,7 +293,7 @@ function createSources(set, opts = {}) {
       const list = set.providers()
       return Array.isArray(list) ? list.filter((p) => p && typeof p.pluginId === 'string') : []
     } catch (e) {
-      log.warn(`sources: providers() failed (${(e && e.name) || 'Error'})`)
+      log.warn('sources: providers() failed')
       return []
     }
   }
@@ -343,7 +352,7 @@ function createSources(set, opts = {}) {
     start() {
       if (disposers.length || disposed) return sync()
       for (const event of EVENTS) disposers.push(set.on(event, (data, pluginId) => onEvent(event, data, pluginId)))
-      disposers.push(set.onChange(() => void sync().catch((e) => log.warn(`sources: sync failed (${(e && e.name) || 'Error'})`))))
+      disposers.push(set.onChange(() => void sync().catch(() => log.warn('sources: sync failed'))))
       return sync()
     },
     sync,

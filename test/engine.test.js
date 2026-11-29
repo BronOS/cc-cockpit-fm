@@ -493,19 +493,24 @@ test('armed: a snapshot() that comes before the stored count is read keeps the 3
   w2.dispose()
 })
 
-test('stale: an answer for a rev that moved on during the request is cached, not emitted', async () => {
+test('stale: an answer for a rev that moved on during the request is neither cached nor emitted', async () => {
   const fm = fakeFm()
   const g = gate()
+  const g2 = gate()
   let n = 0
-  fm.chat = () => (n++ === 0 ? g.p.then(() => lineAnswer('old line')) : lineAnswer('new line'))
+  fm.chat = () => (n++ === 0 ? g.p.then(() => lineAnswer('old line')) : g2.p.then(() => lineAnswer('new line')))
   const w = makeWindow({ fm, sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
   await w.collect()
   await until(() => fm.requests.length === 1)
   w.set.emit('acme.mail', 'item', item('a', 'r2', 40))
   await turns(20)
   g.open()
+  await until(() => fm.requests.length === 2, 'r2 asked')
+  assert.equal(w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a')), undefined, 'the r1 answer is not cached')
+  g2.open()
   await until(() => w.annotations().length === 1)
   assert.deepEqual(w.annotations().map((a) => `${a.rev} ${a.line}`), ['r2 new line'])
+  assert.equal(w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a')).rev, 'r2')
   w.dispose()
 })
 
@@ -620,7 +625,9 @@ test('logs: no text from outside FM: a source that throws, the /health reason, a
 test('logs: a collector that throws when FM emits leaves no text of its own in the log', async () => {
   const w = makeWindow({ sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
   w.ctx.services.emit = () => {
-    throw new Error('COLLECTOR-TEXT-5 from a listener')
+    const e = new Error('COLLECTOR-TEXT-5 from a listener')
+    e.name = 'COLLECTOR-TEXT-6'
+    throw e
   }
   await w.collect()
   await until(() => w.fm.requests.length === 1)

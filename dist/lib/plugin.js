@@ -56,7 +56,7 @@ function start(ctx, opts = {}) {
   let feedsReady = Promise.resolve()
   if (set) {
     sources = createSources(set, { log, clock, onChange: (pluginId) => engine.reconcile(pluginId) })
-    feedsReady = sources.start().catch((e) => log.warn(`feeds: start failed (${(e && e.name) || 'Error'})`))
+    feedsReady = sources.start().catch(() => log.warn('feeds: start failed'))
   }
 
   // "Armed": a collector has called snapshot() in this project lately. The app may merge a reload's leave and

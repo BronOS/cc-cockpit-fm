@@ -17,7 +17,7 @@
 // content nulls in a row from one source back that source off 5 minutes.
 //
 // Nothing is fetched or asked until a collector has called `snapshot()` (no Inbox, no work), and nothing is
-// emitted while Paused. Results for a rev that is no longer the item's are cached, never emitted.
+// emitted while Paused. Results for a rev that is no longer the item's are neither cached nor emitted.
 // Logs carry counts and states only: never item text, a line or a picture.
 
 const { contentOf } = require('./content')
@@ -89,8 +89,8 @@ function createEngine(deps) {
     try {
       deps.emit(event, data)
     } catch (e) {
-      // The name only: a collector's listener can throw its own text through the emit.
-      log.warn(`emit ${event}: failed (${(e && e.name) || 'Error'})`)
+      // A fixed word: a collector's listener can throw its own text (message or name) through the emit.
+      log.warn(`emit ${event}: failed`)
     }
   }
 
@@ -351,13 +351,10 @@ function createEngine(deps) {
       if (r.line) counters.lines[r.basis]++
       else counters.noLine[outcome.why] = (counters.noLine[outcome.why] || 0) + 1
       try {
-        // The item moved on during the request: its answer is still cached for a window at the old rev, unless the
-        // cache already holds another rev (most likely the newer one, from another window), which it must not
-        // overwrite.
+        // An answer for a rev this window has moved past (or an item that went) is not cached: another window may
+        // have cached the newer rev meanwhile, and a get-then-put to check that would race across windows.
         const now = items.get(keyOf(q.source, q.id))
-        const stale = !now || now.rev !== r.rev
-        const there = stale ? await deps.cache.get(r.source, r.id) : null
-        if (!there || there.rev === r.rev) await deps.cache.put(r)
+        if (now && now.rev === r.rev) await deps.cache.put(r)
       } catch (e) {
         noteError('cache')
         log.warn(`cache: put: ${why(e)}`)

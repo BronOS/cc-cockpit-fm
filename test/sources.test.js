@@ -120,19 +120,59 @@ test('buffer: events during a snapshot are checked before they are held, and onl
   s.dispose()
 })
 
+test('logs: a source whose describe() or features() throws at once (a custom error name too) still joins, and logs a fixed word', async () => {
+  const lines = []
+  const log = { info: (...a) => lines.push(a.join(' ')), warn: (...a) => lines.push(a.join(' ')) }
+  const src = fakeSource('acme.mail', [item('a', 'r1', 10)])
+  const bad = () => {
+    const e = new Error('MESSAGE-MARK')
+    e.name = 'NAME-MARK from a mail'
+    throw e
+  }
+  src.handle.describe = bad
+  src.handle.features = bad
+  const set = fakeFeedSet([src])
+  const s = createSources(set, { log, clock: fakeClock() })
+  await s.start()
+  assert.deepEqual(s.get('acme.mail').items.map((i) => i.id), ['a'])
+  assert.ok(lines.length >= 1)
+  assert.doesNotMatch(lines.join(' | '), /MARK/)
+  s.dispose()
+})
+
+test('buffer: a non-ok sync held after an ok one keeps the ok replacement and the updates after it', async () => {
+  const src = fakeSource('acme.mail')
+  const g = gate()
+  src.handle.snapshot = () => g.p
+  const set = fakeFeedSet([src])
+  const s = createSources(set, { clock: fakeClock() })
+  const started = s.start()
+  await turns(5)
+  set.emit('acme.mail', 'sync', { items: [item('new', 'r1', 2)], state: 'ok' })
+  set.emit('acme.mail', 'item', item('later', 'r1', 3))
+  set.emit('acme.mail', 'sync', { items: [], state: 'error', message: 'signed out' })
+  g.open({ items: [item('old', 'r1', 1)], state: 'ok' })
+  await started
+  assert.deepEqual(s.get('acme.mail').items.map((i) => i.id), ['later', 'new'])
+  assert.equal(s.get('acme.mail').state, 'error')
+  s.dispose()
+})
+
 test('feed: labels and actions are looked at in bounded numbers', () => {
   const { item: it } = itemOf({ ...item('a', 'r1', 1), labels: [...Array(1000).fill(''), 'late'], actions: [...Array(1000).fill({}), { id: 'late', label: 'Late' }] })
   assert.deepEqual(it.labels, [])
   assert.deepEqual(it.actions, [])
 })
 
-test('feed: zero-width and direction characters are taken out of what the feed check keeps, and a content rev still compares', () => {
+test('feed: zero-width and direction characters are taken out of titles, previews and names; the rev stays as Inbox reads it', () => {
   const z = String.fromCharCode(0x200b)
   const rlo = String.fromCharCode(0x202e)
   const { item: it } = itemOf({ ...item('a', `r${z}1`, 1), title: `${rlo}Invoice${z} due`, preview: `Pay${rlo} now`, from: { name: `Ann${z}` } })
   assert.equal(it.title, 'Invoice due')
   assert.equal(it.preview, 'Pay now')
   assert.equal(it.from.name, 'Ann')
-  assert.equal(it.rev, 'r1')
+  // An id: Inbox compares it raw (only whitespace and controls folded), so FM keeps it the same way.
+  assert.equal(it.rev, `r${z}1`)
   assert.equal(contentOf({ rev: `r${z}1`, parts: [{ text: 'x' }] }, it.rev).ok, true)
+  assert.equal(contentOf({ rev: 'r1', parts: [{ text: 'x' }] }, it.rev).ok, false)
 })

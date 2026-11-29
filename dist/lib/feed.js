@@ -1,8 +1,10 @@
 'use strict'
 // Copied from bronos.inbox dist/lib/feed.js (cc-cockpit-inbox master 0d76c40, MIT, same author): FM hears the same
 // feeds Inbox does and must check them the same way. Keep the two in step when the feed contract changes.
-// FM's changes: zero-width and direction characters are taken out of every string kept (they are invisible and can
-// reorder what a row shows), and the labels and actions of an item are looked at in bounded numbers.
+// FM's changes: zero-width and direction characters are taken out of titles, previews and names (they are invisible
+// and can reorder what a row shows; `shown`), never out of a rev, an id or a label (Inbox reads those as `line`
+// does, and FM's rev must compare with Inbox's), and the labels and actions of an item are looked at in bounded
+// numbers.
 // What the providers answer, checked and capped (design-v2 "The feed contract" and "The item").
 // Every provider is another plugin, so its answers are untrusted input: a value of the
 // wrong type is dropped (or the whole answer turns into a source error), strings are cut, arrays
@@ -57,9 +59,14 @@ function idText(v, max) {
 /** A one-line string with whitespace runs collapsed to one space, cut to `max`, or null when empty or not a string. */
 function line(v, max) {
   if (typeof v !== 'string') return null
-  const one = v.replace(INVISIBLE, '').replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, ' ').trim()
+  const one = v.replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, ' ').trim()
   if (!one) return null
   return one.length > max ? `${one.slice(0, max - 1)}…` : one
+}
+
+/** `line` for text a person reads (title, preview, names): zero-width and direction characters taken out first. */
+function shown(v, max) {
+  return typeof v === 'string' ? line(v.replace(INVISIBLE, ''), max) : null
 }
 
 function actionsOf(raw) {
@@ -103,24 +110,24 @@ function itemOf(raw) {
   if (!isObj(raw)) return bad
   const id = idText(own(raw, 'id'), CAPS.id)
   const rev = line(own(raw, 'rev'), CAPS.rev)
-  const title = line(own(raw, 'title'), CAPS.title)
+  const title = shown(own(raw, 'title'), CAPS.title)
   const time = posTime(own(raw, 'time'))
   if (!id || !rev || !title || time === null) return bad
   const read = own(raw, 'read')
   const out = { id, rev, title, time, mentionsMe: own(raw, 'mentionsMe') === true, read: typeof read === 'boolean' ? read : null }
-  const preview = line(own(raw, 'preview'), CAPS.preview)
+  const preview = shown(own(raw, 'preview'), CAPS.preview)
   if (preview) out.preview = preview
   const from = own(raw, 'from')
   if (isObj(from)) {
-    const name = line(own(from, 'name'), CAPS.name)
-    const address = line(own(from, 'address'), CAPS.address)
+    const name = shown(own(from, 'name'), CAPS.name)
+    const address = shown(own(from, 'address'), CAPS.address)
     if (name || address) out.from = { ...(name ? { name } : {}), ...(address ? { address } : {}) }
   }
   const to = own(raw, 'to')
   if (TO.has(to)) out.to = to
   const place = own(raw, 'place')
   if (isObj(place) && PLACE_KINDS.has(own(place, 'kind'))) {
-    const name = line(own(place, 'name'), CAPS.name)
+    const name = shown(own(place, 'name'), CAPS.name)
     const status = line(own(place, 'status'), CAPS.placeStatus)
     if (name) out.place = { kind: own(place, 'kind'), name, ...(status ? { status } : {}) }
   }

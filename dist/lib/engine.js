@@ -89,7 +89,8 @@ function createEngine(deps) {
     try {
       deps.emit(event, data)
     } catch (e) {
-      log.warn(`emit ${event}: ${why(e)}`)
+      // The name only: a collector's listener can throw its own text through the emit.
+      log.warn(`emit ${event}: failed (${(e && e.name) || 'Error'})`)
     }
   }
 

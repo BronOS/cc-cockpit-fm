@@ -617,6 +617,19 @@ test('logs: no text from outside FM: a source that throws, the /health reason, a
   w.dispose()
 })
 
+test('logs: a collector that throws when FM emits leaves no text of its own in the log', async () => {
+  const w = makeWindow({ sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
+  w.ctx.services.emit = () => {
+    throw new Error('COLLECTOR-TEXT-5 from a listener')
+  }
+  await w.collect()
+  await until(() => w.fm.requests.length === 1)
+  await turns(50)
+  assert.ok(w.ctx.lines.some((l) => l.startsWith('emit annotation')), w.ctx.lines.join(' | '))
+  assert.doesNotMatch(w.ctx.lines.join('\n'), /COLLECTOR-TEXT/)
+  w.dispose()
+})
+
 test('logs: counts and states only, never item text or a line', async () => {
   const secret = 'Quarterly numbers SECRET-42'
   const mail = fakeSource('acme.mail', [item('a', 'r1', 30, { title: secret, preview: secret })], { content: () => ({ rev: 'r1', parts: [{ text: secret }] }) })

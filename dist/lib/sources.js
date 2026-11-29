@@ -7,9 +7,9 @@
 // `features()` answers are numbered and one that a later call superseded is dropped (an old "content" landing
 // after a newer "none" would bring a content line back). Hardened like Inbox's: a failure of another plugin is
 // logged as a fixed word, never its message or name (either can carry mail text), and a method that throws at
-// once counts as a rejection; events are checked before they are buffered, and at most one ok and one non-ok
-// `sync` are held (an ok one replaces what came before, a non-ok one only an older non-ok one); a buffer overflow asks the snapshot again once at once, then
-// only after a minute.
+// once counts as a rejection; events are checked before they are buffered, and an ok `sync` drops what was held
+// before it (the buffer is bounded by records and by the items held); a buffer overflow asks the snapshot again
+// once at once, then only after a minute; providers are asked in the same step the buffering starts.
 // The source store (design-v2 "How it rides on the services mechanism"): one record per `inbox-feed`
 // provider, kept in line with the provider set and the `item` / `gone` / `sync` events they emit.
 //
@@ -41,6 +41,8 @@ const MAX_BUFFER = 2000
 // After an overflow the snapshot is asked again at once; a second overflow in a row waits this long (a source
 // that floods every snapshot would otherwise be asked in a tight loop).
 const SNAPSHOT_AGAIN_MS = 60000
+// The items the held syncs (and item events) may carry in all: a few full lists of 1,000.
+const MAX_BUFFER_ITEMS = 5000
 const EVENTS = ['item', 'gone', 'sync']
 
 /**
@@ -99,9 +101,16 @@ function createSources(set, opts = {}) {
   }
 
   const live = (r) => !disposed && sources.get(r.pluginId) === r
-  // A provider's method called so that throwing at once is a rejection like any other: never an exception out of
-  // join() or start(), whose catch would log it.
-  const call = (fn) => Promise.resolve().then(fn)
+  // A provider's method called at once (in the same step the buffering starts, so no older event can slip into
+  // the buffer before the provider is asked), with a throw at once turned into a rejection like any other: never
+  // an exception out of join() or start(), whose catch would log it.
+  const call = (fn) => {
+    try {
+      return Promise.resolve(fn())
+    } catch (e) {
+      return Promise.reject(e)
+    }
+  }
 
   /** describe + features once per instance; a failure keeps the fallback and is asked again next snapshot. */
   function describeRecord(r) {
@@ -215,6 +224,7 @@ function createSources(set, opts = {}) {
       r.again = null
     }
     r.buffer = []
+    r.bufferItems = 0
     r.overflow = false
     const describing = describeRecord(r)
     r.pending = (async () => {
@@ -267,21 +277,22 @@ function createSources(set, opts = {}) {
     // Checked first: the buffer holds what feed.js kept (cut and capped), never a raw payload.
     const rec = checkEvent(event, data)
     if (r.buffer) {
-      if (event === 'sync') {
-        // An ok sync is the whole list, so nothing held before it matters. A non-ok one only adds and updates, so the
-        // ok replacement and the updates before it stay; it replaces an older non-ok sync held after that ok one
-        // (the newer last-known list). So at most one ok and one non-ok sync are held.
-        if (rec.state === 'ok') r.buffer = []
-        else {
-          const lastOk = r.buffer.findLastIndex((b) => b.event === 'sync' && b.rec.state === 'ok')
-          r.buffer = r.buffer.filter((b, i) => !(b.event === 'sync' && i > lastOk))
-        }
-      }
-      if (r.buffer.length >= MAX_BUFFER) {
+      // An ok sync is the whole list, so nothing held before it matters. Everything after the last ok sync is kept:
+      // a non-ok sync only adds and updates, and each one's additions count.
+      if (event === 'sync' && rec.state === 'ok') {
         r.buffer = []
+        r.bufferItems = 0
+      }
+      // Bounded by records and by the items the held syncs carry; past either, the buffer goes and the snapshot is
+      // asked again (it is newer than everything dropped).
+      const weight = event === 'sync' ? rec.items.length : 1
+      if (r.buffer.length >= MAX_BUFFER || r.bufferItems + weight > MAX_BUFFER_ITEMS) {
+        r.buffer = []
+        r.bufferItems = 0
         r.overflow = true
       }
       r.buffer.push({ event, rec })
+      r.bufferItems += weight
       return
     }
     applyEvent(r, event, rec)

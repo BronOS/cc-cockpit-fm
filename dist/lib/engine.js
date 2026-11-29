@@ -353,8 +353,12 @@ function createEngine(deps) {
       try {
         // An answer for a rev this window has moved past (or an item that went) is not cached: another window may
         // have cached the newer rev meanwhile, and a get-then-put to check that would race across windows.
-        const now = items.get(keyOf(q.source, q.id))
-        if (now && now.rev === r.rev) await deps.cache.put(r)
+        // Asked again inside put(), right before the write: the item may move on while put() reads.
+        const current = () => {
+          const now = items.get(keyOf(q.source, q.id))
+          return !!now && now.rev === r.rev
+        }
+        if (current()) await deps.cache.put(r, current)
       } catch (e) {
         noteError('cache')
         log.warn(`cache: put: ${why(e)}`)

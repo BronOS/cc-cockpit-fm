@@ -98,7 +98,7 @@ test('snapshot: the backoff timer goes with dispose', async () => {
   assert.equal(clock.pending(), 0)
 })
 
-test('buffer: events during a snapshot are checked before they are held, and only the newest sync is held', async () => {
+test('buffer: events during a snapshot are checked before they are held, and an ok sync drops what was held before it', async () => {
   const src = fakeSource('acme.mail')
   const g = gate()
   src.handle.snapshot = () => g.p
@@ -112,7 +112,7 @@ test('buffer: events during a snapshot are checked before they are held, and onl
   set.emit('acme.mail', 'sync', { items: [item('b', 'r1', 3)], state: 'ok' })
   set.emit('acme.mail', 'item', item('c', 'r1', 4))
   const held = s.buffered('acme.mail')
-  assert.equal(held.filter((h) => h.event === 'sync').length, 1, 'only the newest sync')
+  assert.equal(held.filter((h) => h.event === 'sync').length, 1, 'the ok sync dropped the non-ok one before it')
   assert.ok(JSON.stringify(held).length < 5000, 'held checked and cut, not the raw payloads')
   g.open({ items: [], state: 'ok' })
   await started
@@ -155,6 +155,39 @@ test('buffer: a non-ok sync held after an ok one keeps the ok replacement and th
   await started
   assert.deepEqual(s.get('acme.mail').items.map((i) => i.id), ['later', 'new'])
   assert.equal(s.get('acme.mail').state, 'error')
+  s.dispose()
+})
+
+test("buffer: every event after the last ok sync is kept, so a non-ok sync never loses another one's additions", async () => {
+  const src = fakeSource('acme.mail')
+  const g = gate()
+  src.handle.snapshot = () => g.p
+  const set = fakeFeedSet([src])
+  const s = createSources(set, { clock: fakeClock() })
+  const started = s.start()
+  await turns(5)
+  set.emit('acme.mail', 'sync', { items: [item('a', 'r1', 1)], state: 'ok' })
+  set.emit('acme.mail', 'sync', { items: [item('b', 'r1', 2)], state: 'error' })
+  set.emit('acme.mail', 'item', item('c', 'r1', 3))
+  set.emit('acme.mail', 'sync', { items: [], state: 'error' })
+  g.open({ items: [item('old', 'r1', 0.5)], state: 'ok' })
+  await started
+  assert.deepEqual(s.get('acme.mail').items.map((i) => i.id), ['c', 'b', 'a'])
+  s.dispose()
+})
+
+test('snapshot: the provider is asked in the same step the buffering starts (no gap for an older event)', () => {
+  const src = fakeSource('acme.mail')
+  const calls = []
+  for (const m of ['describe', 'features', 'snapshot']) {
+    src.handle[m] = () => {
+      calls.push(m)
+      return new Promise(() => {})
+    }
+  }
+  const s = createSources(fakeFeedSet([src]), { clock: fakeClock() })
+  void s.start()
+  assert.deepEqual([...calls].sort(), ['describe', 'features', 'snapshot'])
   s.dispose()
 })
 

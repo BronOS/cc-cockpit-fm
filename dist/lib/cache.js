@@ -71,10 +71,15 @@ function createCache(storage, opts = {}) {
     }
   }
 
-  async function put(e) {
+  /**
+   * Write `e`. `still()`, when given, is asked right before the write (after any await here): false skips it, so an
+   * entry whose rev the caller moved past meanwhile never lands over a newer one. Returns the value, or null.
+   */
+  async function put(e, still) {
     const value = { source: e.source, id: e.id, rev: e.rev, line: e.line, labels: e.labels || [], basis: e.basis, at: clock.now() }
     if (e.fallback) value.fallback = true
     const had = count !== null ? await storage.get(cacheKey(e.source, e.id)).catch(() => undefined) : undefined
+    if (still && !still()) return null
     await storage.set(cacheKey(e.source, e.id), value)
     if (count !== null && had === undefined) count++
     if (++writes % PRUNE_EVERY === 0) void prune()

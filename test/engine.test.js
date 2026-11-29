@@ -253,6 +253,40 @@ test('stale: an answer for an old rev never overwrites the newer rev another win
   w.dispose()
 })
 
+test('stale: an item that moves on while the answer is being written to the cache is not cached either', async () => {
+  const fm = fakeFm()
+  let n = 0
+  let armedRead = false
+  fm.chat = () => {
+    if (n++ > 0) return { hang: true }
+    armedRead = true
+    return lineAnswer('old line')
+  }
+  const appStorage = fakeAppStorage()
+  const key = cacheKey('acme.mail', 'a')
+  const g = gate()
+  let held = false
+  const get = appStorage.get
+  // The cache's read inside put() (after the answer came) waits until the item has moved on.
+  appStorage.get = async (k) => {
+    if (armedRead && k === key) {
+      armedRead = false
+      held = true
+      await g.p
+    }
+    return get(k)
+  }
+  const w = makeWindow({ fm, appStorage, sources: [fakeSource('acme.mail', [item('a', 'r1', 30)], { features: [] })] })
+  await w.collect()
+  await until(() => held, 'put() reading')
+  w.set.emit('acme.mail', 'item', item('a', 'r2', 40))
+  await turns(20)
+  g.open()
+  await until(() => fm.requests.length === 2, 'r2 asked')
+  assert.equal(appStorage.map.get(key), undefined)
+  w.dispose()
+})
+
 test("answer: an answer over 1 MiB is the item's fault (retried at 1 minute), not the server's", async () => {
   const fm = fakeFm()
   let n = 0

@@ -1,5 +1,5 @@
 'use strict'
-// `ccc fm` (spec review A37): this window's state, from memory, never waiting on the model. Plain text or
+// `ccc fm`: this window's state, from memory, never waiting on the model. Plain text or
 // `--json`; counts, states and our own error categories only: never fm's text, an item's text or a line.
 
 const HELP = `fm: Apple's on-device model writing Inbox's summary lines (bronos.fm)

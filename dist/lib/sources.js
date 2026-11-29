@@ -1,8 +1,8 @@
 'use strict'
 // Copied from bronos.inbox dist/lib/sources.js (cc-cockpit-inbox master 0d76c40, MIT, same author): FM hears the same
 // feeds Inbox does and must check them the same way. Keep the two in step when the feed contract changes.
-// FM's changes: a non-ok `sync` adds and updates but drops nothing (spec review A36: a signed-out or failing
-// source's list is not news that items went), and `features()` is asked again after every `sync` (design L2: a source emits `sync` when its
+// FM's changes: a non-ok `sync` adds and updates but drops nothing (a signed-out or failing source's list is
+// not news that items went), and `features()` is asked again after every `sync` (a source emits `sync` when its
 // "Let other plugins read full items" setting changes, and nothing else announces a change of `features()`).
 // The source store (design-v2 "How it rides on the services mechanism"): one record per `inbox-feed`
 // provider, kept in line with the provider set and the `item` / `gone` / `sync` events they emit.
@@ -43,7 +43,7 @@ function createSources(set, opts = {}) {
   const log = opts.log || { warn() {} }
   const onChange = opts.onChange || (() => {})
   const callMs = opts.callMs ?? CALL_MS
-  // FM: the deadlines run on the injected clock (spec review A13), the real one by default.
+  // FM: the deadlines run on the injected clock, the real one by default.
   const clock = opts.clock
   const wt = (p, ms, what) => withTimeout(p, ms, what, clock)
   /** pluginId -> record (see `newRecord`) */
@@ -111,7 +111,7 @@ function createSources(set, opts = {}) {
 
   /**
    * Ask `features()` again (after a `sync` event). A changed set is a change of the source; a failure keeps
-   * the set it had (a stale read costs one null from `content`, design L2).
+   * the set it had (a stale read costs one null from `content`).
    */
   function refreshFeatures(r) {
     Promise.resolve()
@@ -147,7 +147,7 @@ function createSources(set, opts = {}) {
     r.refused = s.refused
     r.overCap = s.overCap
     // An ok sync is the whole list. A non-ok one carries the last known list: FM adds and updates from it and
-    // drops nothing (A36; Inbox's copy replaces the list instead).
+    // drops nothing (Inbox's copy replaces the list instead).
     if (s.state === 'ok') {
       r.items = new Map(s.items.map((it) => [it.id, { ...it, source: r.pluginId }]))
       if (s.asOf !== null) r.asOf = s.asOf

@@ -1,23 +1,23 @@
 'use strict'
-// The work of one window (design §5 "The work"; spec review A1-A10, A30-A38): what this window's feeds hold,
+// The work of one window: what this window's feeds hold,
 // what needs a line, one model request at a time, and the `inbox-annotate` v1 events.
 //
 // Items come from the feed store (lib/sources.js, Inbox's own, over `useAll('inbox-feed')`): after any change of
 // a source, `reconcile(pluginId)` compares the source's items with what this window holds. An item needs work
-// when this window has no result for its current rev whose basis fits the source's features now (A6): a
+// when this window has no result for its current rev whose basis fits the source's features now: a
 // preview-based line is redone once the source shares content, a content-based one is cleared when it stops.
 //
 // The queue is worked newest `time` first, one entry at a time:
 //   1. the cache (another window may have answered): a hit is used without a request, model ready or not;
-//   2. with the model ready, a claim (A31), the cache once more, then content (when the source has the feature,
-//      raced at 25 s, A13) or title + preview, then one request (60 s);
+//   2. with the model ready, a claim, the cache once more, then content (when the source has the feature,
+//      raced at 25 s) or title + preview, then one request (60 s);
 //   3. the answer: a line, "no line" (final for that rev), an overflow (once more at half), or a retry.
 // Retries of an item are at 1, 5 and 30 minutes; after them a content-based item goes the title + preview way
-// (cached as `basis: 'preview', fallback: true`), a preview-based one waits for its next rev (A2). Three
+// (cached as `basis: 'preview', fallback: true`), a preview-based one waits for its next rev. Three
 // content nulls in a row from one source back that source off 5 minutes.
 //
 // Nothing is fetched or asked until a collector has called `snapshot()` (no Inbox, no work), and nothing is
-// emitted while Paused (A35). Results for a rev that is no longer the item's are cached, never emitted (A36).
+// emitted while Paused. Results for a rev that is no longer the item's are cached, never emitted.
 // Logs carry counts and states only: never item text, a line or a picture.
 
 const { contentOf } = require('./content')
@@ -30,7 +30,7 @@ const REQUEST_MS = 60000
 const SOURCE_NULLS = 3
 const SOURCE_BACKOFF_MS = 5 * 60000
 const LOSER_WAIT_MS = 15000
-// A source answers at most 30 `content` calls a minute and answers null past that, with no queue (A2); the
+// A source answers at most 30 `content` calls a minute and answers null past that, with no queue; the
 // model takes about 1 s an item, so without spacing a first run would hit the limit, take 3 nulls and back the
 // source off 5 minutes every 30 items. One call per source every 2 s keeps under it; other sources' items and
 // preview items run meanwhile.
@@ -39,7 +39,7 @@ const MAX_ANNOTATIONS = 5000
 const CLEARED_MAX = 500
 
 /**
- * Whether a result `r` is done for an item whose source has (or not) the `content` feature (A6): a content
+ * Whether a result `r` is done for an item whose source has (or not) the `content` feature: a content
  * line needs the feature; a preview line is redone once the source shares content, unless it is the fallback.
  */
 function fits(r, hasContent) {
@@ -93,7 +93,7 @@ function createEngine(deps) {
 
   const annotationOf = (r) => ({ source: r.source, id: r.id, rev: r.rev, line: r.line, labels: [...r.labels] })
 
-  /** The annotations this window shows: a line for an item it holds, at the item's current rev (A35). */
+  /** The annotations this window shows: a line for an item it holds, at the item's current rev. */
   function current() {
     const out = []
     for (const [key, r] of results) {
@@ -120,7 +120,7 @@ function createEngine(deps) {
     queue.set(key, { source: it.source, id: it.id, rev: it.rev, time: it.time, attempts: 0, notBefore: 0, fallback: false, looked: false, back: false })
   }
 
-  /** Bring this window in line with one source's items now (any change of the source, A36). */
+  /** Bring this window in line with one source's items now (any change of the source). */
   function reconcile(pluginId) {
     if (disposed) return
     const view = sources() ? sources().get(pluginId) : null
@@ -152,7 +152,7 @@ function createEngine(deps) {
           queue.delete(key)
           continue
         }
-        // The basis no longer fits: a content line with sharing off is cleared now (A6, D5); a preview line
+        // The basis no longer fits: a content line with sharing off is cleared now; a preview line
         // stays shown until the content one replaces it.
         if (r.basis === 'content') {
           if (r.line && before && before.hasContent) cleared.push({ source: r.source, id: r.id })
@@ -173,7 +173,7 @@ function createEngine(deps) {
     const it = items.get(key)
     const before = results.get(key)
     if (!it) return
-    if (it.rev !== r.rev) return // an answer for an older rev: cached only (A36)
+    if (it.rev !== r.rev) return // an answer for an older rev: cached only
     if (!fits(r, it.hasContent)) return
     results.set(key, r)
     const q = queue.get(key)
@@ -282,7 +282,7 @@ function createEngine(deps) {
       return
     }
     if (!q.fallback && it.hasContent) {
-      // Content kept failing: the line is made from title + preview for this rev (A2).
+      // Content kept failing: the line is made from title + preview for this rev.
       q.fallback = true
       q.attempts = 0
       q.notBefore = 0
@@ -296,7 +296,7 @@ function createEngine(deps) {
     if (!live(q)) return void queue.delete(keyOf(q.source, q.id))
     if (await fromCache(q)) return
     if (!(await deps.cache.claim(q.source, q.id, q.rev))) {
-      // Another window is on it: to the back, and look in the cache again later (A31).
+      // Another window is on it: to the back, and look in the cache again later.
       counters.claimsLost++
       q.back = true
       q.looked = false
@@ -365,7 +365,7 @@ function createEngine(deps) {
     return null
   }
 
-  /** One model request, with the overflow retry at half the text (A5). */
+  /** One model request, with the overflow retry at half the text. */
   async function ask(q, input) {
     for (const factor of [1, 0.5]) {
       if (!deps.serve.ready() || !deps.serve.socket) return { kind: 'later' }

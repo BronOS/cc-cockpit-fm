@@ -1,5 +1,5 @@
 'use strict'
-// The cache and the claims (task 02 rule 9; spec review A31, A34).
+// The cache and the claims.
 
 const test = require('node:test')
 const assert = require('node:assert/strict')

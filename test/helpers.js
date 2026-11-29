@@ -91,7 +91,7 @@ const lineAnswer = (line, needsReply = false) => ({
   json: { object: 'chat.completion', model: 'system', choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', refusal: null, content: JSON.stringify({ needsReply, line }) } }], usage: { prompt_tokens: 77, completion_tokens: 37, total_tokens: 114 } },
 })
 // The bodies fm serve answered on macOS 27.2.1 (2026-11-29): overflow, badModel and health measured by dev-rosa;
-// guardrail's message is the text spec review A5 recorded (not captured again here), in the same envelope.
+// guardrail's message is a message recorded from the real model earlier (not captured again here), in the same envelope.
 const REAL = {
   overflow: { status: 500, json: { error: { type: 'server_error', code: '500', message: "The session's transcript exceeded the model's context size." } } },
   guardrail: { status: 500, json: { error: { type: 'server_error', code: '500', message: "The model's safety guardrails were triggered." } } },

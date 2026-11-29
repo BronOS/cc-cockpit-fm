@@ -1,5 +1,5 @@
 'use strict'
-// The work (task 02 rules 3-10; spec review A1, A2, A5, A6, A30, A31, A35, A36, A38) through `start(ctx)`, with
+// The work through `start(ctx)`, with
 // fake feeds, a scripted fake fm on a real unix socket and a fake clock.
 
 const test = require('node:test')
@@ -34,7 +34,7 @@ test('no collector, no work: nothing is fetched or asked until snapshot() was ca
   w.dispose()
 })
 
-test('feeds: items a source held before FM subscribed come from its snapshot() (A30)', async () => {
+test('feeds: items a source held before FM subscribed come from its snapshot()', async () => {
   const mail = fakeSource('acme.mail', [item('a', 'r1', 10), item('b', 'r1', 20)])
   const w = makeWindow({ sources: [mail] })
   await w.collect()
@@ -45,7 +45,7 @@ test('feeds: items a source held before FM subscribed come from its snapshot() (
   w.dispose()
 })
 
-test('annotation: the whole annotation as design §3; describe and features; snapshot holds the current set', async () => {
+test('annotation: the whole annotation as Inbox documents it; describe and features; snapshot holds the current set', async () => {
   const w = makeWindow({ sources: [fakeSource('acme.mail', [item('a', 'r1', 10)])] })
   assert.deepEqual(await w.annotate.describe(), { label: 'Summary' })
   assert.deepEqual(await w.annotate.features(), [])
@@ -79,7 +79,7 @@ test('queue: newest time first, one model request at a time', async () => {
   w.dispose()
 })
 
-test('within seconds: with an empty queue an item event is annotated with no timer at all (A38)', async () => {
+test('within seconds: with an empty queue an item event is annotated with no timer at all', async () => {
   const mail = fakeSource('acme.mail', [])
   const w = makeWindow({ sources: [mail] })
   await w.collect()
@@ -113,7 +113,7 @@ test('queue: a newer rev replaces the queued one; gone removes queued items and 
   w.dispose()
 })
 
-test('sync: ids missing from an ok sync are cleared; a non-ok sync keeps them; a leaving source clears its items (A36)', async () => {
+test('sync: ids missing from an ok sync are cleared; a non-ok sync keeps them; a leaving source clears its items', async () => {
   const mail = fakeSource('acme.mail', [item('a', 'r1', 30), item('b', 'r1', 20)], { features: [] })
   const w = makeWindow({ sources: [mail] })
   await w.collect()
@@ -146,7 +146,7 @@ test('content: with the feature, content(id) is read and its parts sent; without
   w.dispose()
 })
 
-test('content: a null or wrong-rev answer is retried at 1, 5 and 30 minutes, then title plus preview (A2)', async () => {
+test('content: a null or wrong-rev answer is retried at 1, 5 and 30 minutes, then title plus preview', async () => {
   let answers = 0
   const mail = fakeSource('acme.mail', [item('a', 'r1', 30)], { content: () => (++answers === 1 ? { rev: 'r0', parts: [{ text: 'old' }] } : null) })
   const w = makeWindow({ sources: [mail] })
@@ -187,7 +187,7 @@ test('content: three nulls in a row back the source off 5 minutes, never a tight
   w.dispose()
 })
 
-test('content: calls to one source are spaced 2 s apart, so a 30-a-minute source never answers null (A2)', async () => {
+test('content: calls to one source are spaced 2 s apart, so a 30-a-minute source never answers null', async () => {
   const items = Array.from({ length: 70 }, (_, i) => item(`i${i}`, 'r1', 1000 - i))
   let w
   const calls = []
@@ -195,7 +195,7 @@ test('content: calls to one source are spaced 2 s apart, so a 30-a-minute source
     content: (id) => {
       const now = w.clock.now()
       calls.push(now)
-      // The sources' limiter (A2): 30 calls in any 60 s, no queue; past that, null.
+      // The sources' limiter: 30 calls in any 60 s, no queue; past that, null.
       if (calls.filter((t) => t > now - 60000).length > 30) return null
       return { rev: 'r1', parts: [{ from: 'Dana', text: `Full text of ${id}` }] }
     },
@@ -308,7 +308,7 @@ test('socket: a request cut on the socket twice while /health answers is retried
   w.dispose()
 })
 
-test('stale: an answer for a rev that moved on during the request is cached, not emitted (A36)', async () => {
+test('stale: an answer for a rev that moved on during the request is cached, not emitted', async () => {
   const fm = fakeFm()
   const g = gate()
   let n = 0
@@ -324,7 +324,7 @@ test('stale: an answer for a rev that moved on during the request is cached, not
   w.dispose()
 })
 
-test('cache: a window started later asks nothing for cached revs; snapshot holds only its own feed items (A31, A35)', async () => {
+test('cache: a window started later asks nothing for cached revs; snapshot holds only its own feed items', async () => {
   const storage = fakeAppStorage()
   const w1 = makeWindow({ appStorage: storage, sources: [fakeSource('acme.mail', [item('a', 'r1', 30), item('b', 'r1', 20)], { features: [] })] })
   await w1.collect()
@@ -380,7 +380,7 @@ test('paused: a sync with nothing, no requests; unpaused, the lines again and th
   w.dispose()
 })
 
-test('share setting: content lines are cleared when the source stops sharing and redone from the preview; a preview line is redone once it shares (A6)', async () => {
+test('share setting: content lines are cleared when the source stops sharing and redone from the preview; a preview line is redone once it shares', async () => {
   const mail = fakeSource('acme.mail', [item('a', 'r1', 30)])
   const w = makeWindow({ sources: [mail] })
   await w.collect()

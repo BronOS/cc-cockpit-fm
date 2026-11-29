@@ -1,14 +1,14 @@
 'use strict'
-// FeedContent as FM takes it from a source's `content(id)` (design §4; spec review A1, A3, A9, A10). The source
+// FeedContent as FM takes it from a source's `content(id)`. The source
 // is another plugin, so its answer is untrusted: the caps are checked again here, whatever the source promised.
 //
-// - The rev must be exactly the rev FM queued (A1); anything else is "no content" and the item is tried later.
+// - The rev must be exactly the rev FM queued; anything else is "no content" and the item is tried later.
 // - Text: control characters dropped (newlines and tabs kept), at most 200 parts, at most 50,000 characters in
-//   all, cut the way the sources cut (A3): the oldest parts dropped whole, never the first (the item's opening).
-// - Pictures: at most 4, the four types only, each 1 byte to 700 KiB (L1), and the magic bytes must match the
-//   mime (A9: a truncated or mislabelled picture made the model invent "a black screen"). A bad picture is
+//   all, cut the way the sources cut: the oldest parts dropped whole, never the first (the item's opening).
+// - Pictures: at most 4, the four types only, each 1 byte to 700 KiB, and the magic bytes must match the
+//   mime (a truncated or mislabelled picture made the model invent "a black screen"). A bad picture is
 //   dropped alone; the text stays.
-// - No text at all is null (A10): the item then goes the title + preview way after its retries.
+// - No text at all is null: the item then goes the title + preview way after its retries.
 
 const { isObj, own } = require('./util')
 
@@ -81,7 +81,7 @@ function imageOf(raw) {
   const mime = own(raw, 'mime')
   const bytes = own(raw, 'bytes')
   if (!MIMES.includes(mime) || !(bytes instanceof Uint8Array)) return null
-  // byteLength, never the ArrayBuffer's: a Buffer view on Node's pool carries other memory (A9).
+  // byteLength, never the ArrayBuffer's: a Buffer view on Node's pool carries other memory.
   if (bytes.byteLength < 1 || bytes.byteLength > CONTENT_CAPS.imageBytes) return null
   if (!magicOk(mime, bytes)) return null
   return { mime, base64: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64') }

@@ -1,5 +1,5 @@
 'use strict'
-// The child (task 02 rule 1 and 2; spec review A32, A33): argv, the socket folder, health, restart, license, no fm.
+// The child: argv, the socket folder, health, restart, license, no fm.
 
 const test = require('node:test')
 const assert = require('node:assert/strict')

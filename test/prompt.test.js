@@ -1,5 +1,5 @@
 'use strict'
-// The request body, the cut and the answer (task 02 rules 6 and 7; spec review A3, A4, A5, A7, A8, A9).
+// The request body, the cut and the answer.
 
 const test = require('node:test')
 const assert = require('node:assert/strict')
@@ -33,7 +33,7 @@ test('request: without content, title plus preview, and the item\'s sender when 
   assert.equal(userText(p.requestBody({ title: 'Deploy', from: 'Dana', preview: 'Can you confirm Friday?' })), 'Title: Deploy\n\nFrom: Dana\nPreview: Can you confirm Friday?')
 })
 
-test('request: the title is prepended to content (A8) and the reader\'s own messages are marked (you) (A7)', () => {
+test('request: the title is prepended to content and the reader\'s own messages are marked (you)', () => {
   const t = userText(p.requestBody({ title: 'Deploy', parts: [{ from: 'Dana', time: Date.UTC(2026, 10, 29, 9, 5), text: 'Confirm?' }, { self: true, text: 'Yes, Friday.' }] }))
   assert.match(t, /^Title: Deploy\n\n\[Dana, 2026-11-29 09:05 UTC\]\nConfirm\?\n\n\[the reader \(you\)\]\nYes, Friday\.$/)
 })
@@ -70,7 +70,7 @@ test('cut: one part alone over the budget is cut at its end', () => {
   assert.ok(t.endsWith('…'))
 })
 
-test('budget: 12,000 characters less the instructions, the schema, the title and 400 per picture (A4)', () => {
+test('budget: 12,000 characters less the instructions, the schema, the title and 400 per picture', () => {
   const fixed = p.INSTRUCTIONS.length + JSON.stringify(p.SCHEMA).length
   assert.equal(p.textBudget(0, ''), 12000 - fixed)
   assert.equal(p.textBudget(4, 'abc'), 12000 - fixed - 3 - 1600)
@@ -105,7 +105,7 @@ test('answer: a line, cut to 200 characters and one line; needsReply adds the ne
   assert.deepEqual(long.labels, [])
 })
 
-test('answer: the real overflow and guardrail bodies (A5), told apart by message only', () => {
+test('answer: the real overflow and guardrail bodies, told apart by message only', () => {
   assert.deepEqual(p.answerOf(REAL.overflow.status, REAL.overflow.json), { kind: 'overflow' })
   assert.deepEqual(p.answerOf(REAL.guardrail.status, REAL.guardrail.json), { kind: 'noLine', why: 'guardrail' })
   assert.deepEqual(p.answerOf(500, { error: { type: 'server_error', code: '500', message: 'Something else went wrong.' } }), { kind: 'retry', code: 500 })
@@ -159,7 +159,7 @@ test('content: a hostile answer is cut or refused (wrong rev, oversize text, 9 p
   assert.equal(c.parts[0].text, 'hi')
 })
 
-test('content: a Buffer view on a pool sends its own bytes only (A9)', () => {
+test('content: a Buffer view on a pool sends its own bytes only', () => {
   const pool = Buffer.alloc(64, 7)
   PNG.forEach((b, i) => (pool[10 + i] = b))
   const view = pool.subarray(10, 10 + PNG.length)

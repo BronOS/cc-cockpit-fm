@@ -1,5 +1,5 @@
 'use strict'
-// The app-wide cache of lines (design §5 "The cache"; spec review A6, A31, A34), in `ctx.appStorage`: main owns
+// The app-wide cache of lines, in `ctx.appStorage`: main owns
 // it, so every window reads what any window wrote, and a second window asks the model nothing for revs a first
 // one did.
 //
@@ -10,7 +10,7 @@
 // - Kept to the newest 5,000 by `at`: pruned at start and every 200 writes of this window, when more than 5,500
 //   keys are there (reading every value is the only way to see `at`, so not on every write). Both windows may
 //   prune at once; deleting the same old key twice is harmless.
-// - Claims (A31): before a request a window takes `cl:<hash(source, id, rev)>:<minute>` with the atomic
+// - Claims: before a request a window takes `cl:<hash(source, id, rev)>:<minute>` with the atomic
 //   `increment`; 1 means it is this window's. A claim counts for this minute and the next one, so one older than
 //   2 minutes is ignored (a window that died mid-request blocks nobody for long). A get then set is not atomic
 //   across windows, so the cost of a lost race is one duplicate request, never a wrong line: both write the same

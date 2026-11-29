@@ -1,6 +1,6 @@
 'use strict'
-// HTTP over fm serve's unix socket (node:http with socketPath; never a TCP port: fm serve has no sign-in, D6).
-// One request, one deadline on the injected clock (A13), a capped answer. A refusal to connect (no socket yet,
+// HTTP over fm serve's unix socket (node:http with socketPath; never a TCP port: fm serve has no sign-in).
+// One request, one deadline on the injected clock, a capped answer. A refusal to connect (no socket yet,
 // the child gone) is an error with `socket: true`, a deadline one with `timeout: true`, so the caller can tell
 // the server's trouble from the item's.
 

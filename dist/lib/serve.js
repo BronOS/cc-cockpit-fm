@@ -1,5 +1,5 @@
 'use strict'
-// The `fm serve --socket` child and its health (design §5 "The model process"; spec review A13, A32, A33).
+// The `fm serve --socket` child and its health.
 //
 // - One child per window through `ctx.processes` (argv, no shell). An app without `ctx.processes` leaves FM idle.
 // - The socket sits in a folder of its own, made 0700 by mkdtemp and named for the host's pid, one folder per

@@ -1,5 +1,5 @@
 'use strict'
-// `ccc fm` (task 02 rule 11; spec review A37) and the manifest.
+// `ccc fm` and the manifest.
 
 const test = require('node:test')
 const assert = require('node:assert/strict')

@@ -60,7 +60,7 @@ test('claims: the first window wins; the claim holds this minute and the next; r
   assert.equal(await b.claim('s', 'i', 'r1'), true, 'released: free again')
 })
 
-test('claims: a window that died holding a claim blocks the others for 2 minutes at most', async () => {
+test('claims: a window that died holding a claim blocks the others for 2 to 3 minutes', async () => {
   const storage = fakeAppStorage()
   const clock = fakeClock()
   const dead = createCache(storage, { clock })
@@ -70,6 +70,23 @@ test('claims: a window that died holding a claim blocks the others for 2 minutes
   await clock.advance(CLAIM_MS)
   assert.equal(await b.claim('s', 'i', 'r1'), false)
   await clock.advance(CLAIM_MS)
+  assert.equal(await b.claim('s', 'i', 'r1'), false)
+  await clock.advance(CLAIM_MS)
+  assert.equal(await b.claim('s', 'i', 'r1'), true)
+})
+
+test('claims: a claim taken at the end of a minute still holds a full 2 minutes later', async () => {
+  const storage = fakeAppStorage()
+  const clock = fakeClock()
+  const a = createCache(storage, { clock })
+  const b = createCache(storage, { clock })
+  await clock.advance(CLAIM_MS - 1000)
+  assert.equal(await a.claim('s', 'i', 'r1'), true)
+  // 61 s later, two minute boundaries on: a request of up to 60 s is still in flight.
+  await clock.advance(61000)
+  assert.equal(await b.claim('s', 'i', 'r1'), false)
+  assert.equal(await a.claim('s', 'i', 'r1'), true, 'still mine')
+  await clock.advance(60000)
   assert.equal(await b.claim('s', 'i', 'r1'), true)
 })
 

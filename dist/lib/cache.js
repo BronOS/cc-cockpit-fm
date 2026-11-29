@@ -11,8 +11,10 @@
 //   keys are there (reading every value is the only way to see `at`, so not on every write). Both windows may
 //   prune at once; deleting the same old key twice is harmless.
 // - Claims: before a request a window takes `cl:<hash(source, id, rev)>:<minute>` with the atomic
-//   `increment`; 1 means it is this window's. A claim counts for this minute and the next one, so one older than
-//   2 minutes is ignored (a window that died mid-request blocks nobody for long). A get then set is not atomic
+//   `increment`; 1 means it is this window's. A claim counts for its minute and the two after it, so it holds at
+//   least 2 minutes (a request takes up to 60 s; one taken at a minute's end must still hold a full minute later)
+//   and at most 3 (a window that died mid-request blocks nobody for long). A claim race at a minute boundary
+//   costs one duplicate request to a free local model. A get then set is not atomic
 //   across windows, so the cost of a lost race is one duplicate request, never a wrong line: both write the same
 //   rev's answer.
 
@@ -84,11 +86,11 @@ function createCache(storage, opts = {}) {
     const base = claimBase(source, id, rev)
     const minute = Math.floor(clock.now() / CLAIM_MS)
     const held = mine.get(base)
-    if (held !== undefined && minute - held <= 1) return true
+    if (held !== undefined && minute - held <= 2) return true
     try {
-      // Someone took it last minute and it is not ours: still theirs (a claim lives up to 2 minutes). Read
-      // before the increment, so a lost attempt leaves no key that would block the next minute's attempt.
-      if ((await storage.get(`${base}${minute - 1}`)) !== undefined) return false
+      // Someone took it in one of the last two minutes and it is not ours: still theirs. Read before the
+      // increment, so a lost attempt leaves no key that would block a later attempt.
+      for (const m of [minute - 1, minute - 2]) if ((await storage.get(`${base}${m}`)) !== undefined) return false
       const n = await storage.increment(`${base}${minute}`)
       if (n !== 1) return false
       mine.set(base, minute)

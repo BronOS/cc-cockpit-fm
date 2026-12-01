@@ -28,6 +28,11 @@ test('request: model system, stream false, temperature 0, the json_schema format
     assert.equal(b.temperature, 0)
     assert.deepEqual(b.response_format, { type: 'json_schema', json_schema: { name: 'annotation', schema: p.SCHEMA } })
     assert.deepEqual(Object.keys(p.SCHEMA.properties), ['line', 'needsReply'])
+    // The boolean first, the free text last: with line first the model ran away in it on some items (measured).
+    assert.deepEqual(p.SCHEMA['x-order'], ['needsReply', 'line'])
+    // max_completion_tokens, never max_tokens: fm serve ignores max_tokens (measured).
+    assert.equal(b.max_completion_tokens, p.ANSWER_TOKENS)
+    assert.equal('max_tokens' in b, false)
     assert.deepEqual(b.messages[0], { role: 'system', content: p.INSTRUCTIONS })
   }
 })
@@ -134,6 +139,24 @@ test('answer: refusal, content filter, empty and unreadable message content are 
   assert.equal(p.answerOf(200, lineAnswer('   ').json).why, 'empty')
   assert.equal(p.answerOf(200, choice({ refusal: null, content: 'not json' })).why, 'bad')
   assert.equal(p.answerOf(200, choice({ refusal: null, content: '[1]' })).why, 'bad')
+})
+
+test('answer: an answer at the token cap, or one without needsReply, is a runaway, never a line', () => {
+  const capped = lineAnswer('Dana asks you to confirm.', true).json
+  capped.usage.completion_tokens = p.ANSWER_TOKENS
+  assert.deepEqual(p.answerOf(200, capped), { kind: 'runaway' })
+  // As fm serve answers one: HTTP 200, finish_reason stop, the field after the cut one left out.
+  const cut = (content, used) => ({ choices: [{ finish_reason: 'stop', message: { refusal: null, content } }], ...(used ? { usage: { completion_tokens: used } } : {}) })
+  assert.deepEqual(p.answerOf(200, cut('{"line":"Dana Dana Dana"}', p.ANSWER_TOKENS)), { kind: 'runaway' })
+  // At the cap even when the JSON does not parse: "bad" would be final.
+  assert.deepEqual(p.answerOf(200, cut('{"needsReply":true,"line":"Dana Da', p.ANSWER_TOKENS)), { kind: 'runaway' })
+  // No usage: needsReply missing or not a boolean is the cap's mark.
+  assert.deepEqual(p.answerOf(200, cut('{"line":"Dana asks."}')), { kind: 'runaway' })
+  assert.deepEqual(p.answerOf(200, cut('{"line":"Dana asks.","needsReply":"yes"}')), { kind: 'runaway' })
+  // Cut while writing the line (measured with a cap of 10): the line is left out, not cut short.
+  assert.deepEqual(p.answerOf(200, cut('{"needsReply": true}')), { kind: 'runaway' })
+  // Under the cap with both fields: a line.
+  assert.equal(p.answerOf(200, cut('{"needsReply":false,"line":"Dana asks."}', p.ANSWER_TOKENS - 1)).kind, 'line')
 })
 
 test('answer: a 200 that is not JSON or has no choice or message is a glitch of the server, retried', () => {

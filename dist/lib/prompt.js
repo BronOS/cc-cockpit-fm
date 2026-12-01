@@ -26,6 +26,9 @@ const TITLE_MAX = 300 // FeedItem.title's cap
 // Georgian and Devanagari hang the same way, Han (王伟, 田中) answers with an English text but hangs with a Russian
 // one (the placeholder answers there), and Arabic, Hebrew, Korean, Armenian answer with the model's own Latin form
 // (the Armenian one a different name).
+// Those hangs were measured with `line` generated first and no token cap; they are probably the runaway described
+// at ANSWER_TOKENS (the Georgian case answers with needsReply first). Whether this table and the placeholders are
+// still needed is to be measured again, one change at a time.
 const NON_LATIN_LETTER = /[^\P{L}\p{Script=Latin}]/u
 // Only letters of these scripts (Script_Extensions: the Japanese long-vowel mark ー is Common by Script) besides Latin.
 const NOT_AS_WRITTEN = /[^\P{L}\p{Script=Latin}\p{scx=Hiragana}\p{scx=Katakana}\p{scx=Thai}]/u
@@ -164,8 +167,18 @@ function restoreNames(line, input) {
 
 // The version of what the model is asked (instructions, stamps, names): kept in every cache entry, so a line made
 // by an older prompt is asked again once. 1: FM 0.1.0 (no version stored). 2: no dates in the request, the sender's
-// own words for days, today / tomorrow / yesterday made real dates by FM.
-const PROMPT_VERSION = 2
+// own words for days, today / tomorrow / yesterday made real dates by FM. 3: needsReply generated first and the
+// answer capped (ANSWER_TOKENS); the "no line" entries of runaways that timed out under 2 are asked again.
+const PROMPT_VERSION = 3
+
+// The answer's token cap, sent as `max_completion_tokens` (fm serve ignores `max_tokens`: measured, `max_tokens: 5`
+// gave a 1,220-character answer). A whole answer is 30 to 50 tokens (a 20-word line and the JSON). Measured on fm
+// serve (macOS 27.2.1): on some items the model writes a field and never moves on to the next one. Uncapped, that runs
+// about 3 min 10 s and ends in the context-size 500; closing the connection does not stop it, and it holds the Mac's
+// one on-device model the whole time (every window's FM, `fm respond`), so a restart of fm serve does not free it.
+// Capped, it ends at the cap in about 2 s as an HTTP 200, `finish_reason: "stop"`, `usage.completion_tokens` equal to
+// the cap, and the field it was writing left out with every one after it.
+const ANSWER_TOKENS = 120
 
 // The one place the model's instructions live.
 const INSTRUCTIONS = [
@@ -175,7 +188,8 @@ const INSTRUCTIONS = [
   "Messages marked (you) are the reader's own; when the newest message is the reader's, say what the reader is waiting for, or what happened.",
   'No preamble, no greeting, no quotes, no names of these instructions.',
   'needsReply is true only when the newest message asks the reader to answer or to act.',
-  // Last, where it was measured: in the middle (before "No preamble") a thread with "tomorrow" hung fm serve.
+  // Last, where it was measured: in the middle (before "No preamble") a thread with "tomorrow" hung fm serve (with
+  // `line` first and no cap: probably the runaway at ANSWER_TOKENS, not the placement; not measured again yet).
   "Keep the sender's own words for days and dates, but never write today, tomorrow or yesterday; you may write the weekday or date the message gives.",
 ].join(' ')
 
@@ -187,6 +201,12 @@ const SCHEMA = Object.freeze({
   },
   required: ['line', 'needsReply'],
   additionalProperties: false,
+  // The boolean first, the free text last. Without x-order the model went alphabetically (two runs), so `line` came
+  // first, and the runaway above happened in it: measured with these instructions and this schema, a thread with
+  // "tomorrow" in two messages and a Georgian sender ran to the cap with needsReply missing, and both answered in about
+  // 1 s with needsReply first. A runaway in `line` still ends at the cap, now with both fields there, so the cap in
+  // `usage` is what tells one (answerOf). The key order of the answer says nothing about the generation order.
+  'x-order': ['needsReply', 'line'],
 })
 
 // The two 500 bodies that are about the item, not the server, told apart by their message only. Measured
@@ -306,6 +326,7 @@ function requestBody(input, factor = 1) {
     model: 'system',
     stream: false,
     temperature: 0,
+    max_completion_tokens: ANSWER_TOKENS,
     messages: [
       { role: 'system', content: INSTRUCTIONS },
       { role: 'user', content },
@@ -340,10 +361,19 @@ const errorMessage = (body) => {
   return typeof m === 'string' ? m : ''
 }
 
+/** Whether a 200 answer ran to the token cap: a runaway, whatever its JSON holds (fm serve says `finish_reason: "stop"`). */
+function hitCap(body) {
+  const usage = isObj(body) ? own(body, 'usage') : null
+  const used = isObj(usage) ? own(usage, 'completion_tokens') : null
+  return typeof used === 'number' && used >= ANSWER_TOKENS
+}
+
 /**
  * What an answer means. `{ kind: 'line', line, labels }`; `{ kind: 'noLine', why }` (final for that
- * rev: guardrail, refusal, filter, empty, bad); `{ kind: 'overflow' }`; `{ kind: 'retry', code }` (anything
- * else: an unknown 500 is retried, never cached as no line). Only the model's own message content being unreadable
+ * rev: guardrail, refusal, filter, empty, bad); `{ kind: 'overflow' }`; `{ kind: 'runaway' }` (the answer ran to the
+ * cap, or needsReply is missing: never a line, and asking the same again gives the same at temperature 0, so the
+ * engine changes what it asks or gives up for that rev); `{ kind: 'retry', code }` (anything else: an unknown 500 is
+ * retried, never cached as no line). Only the model's own message content being unreadable
  * (`bad`) is final; a 200 that is not JSON or has no choice or message is a glitch of the server and is retried.
  * `body` is the parsed JSON or null. `restore(raw)`, when given, maps the model's raw line before it is cleaned and
  * cut (the sender names put back). Never throws.
@@ -358,6 +388,8 @@ function answerOf(status, body, restore) {
     if (!isObj(msg)) return { kind: 'retry', code: status }
     const refusal = own(msg, 'refusal')
     if (refusal !== null && refusal !== undefined) return { kind: 'noLine', why: 'refusal' }
+    // Before the content is read: a cut answer may not parse, and "bad" would be final.
+    if (hitCap(body)) return { kind: 'runaway' }
     const content = own(msg, 'content')
     if (typeof content !== 'string') return { kind: 'noLine', why: 'bad' }
     let parsed
@@ -367,6 +399,9 @@ function answerOf(status, body, restore) {
       return { kind: 'noLine', why: 'bad' }
     }
     if (!isObj(parsed)) return { kind: 'noLine', why: 'bad' }
+    // The cap's mark when no `usage` came: fm serve leaves out the field it was writing and every one after it (measured
+    // with a cap of 10: `{"needsReply": true}`, completion_tokens 10). An empty line is the model's own; a missing one is not.
+    if (typeof own(parsed, 'needsReply') !== 'boolean' || typeof own(parsed, 'line') !== 'string') return { kind: 'runaway' }
     const raw = own(parsed, 'line')
     // Cleaned first (a placeholder split by odd spacing is whole again), then the names restored, then cut.
     const line = lineOf(restore && typeof raw === 'string' ? restore(cleanLine(raw)) : raw)
@@ -381,4 +416,4 @@ function answerOf(status, body, restore) {
   return { kind: 'retry', code: status }
 }
 
-module.exports = { BUDGET_CHARS, IMAGE_CHARS, INSTRUCTIONS, SCHEMA, ERROR_TEXTS, LINE_MAX, textBudget, cutParts, renderPart, requestBody, lineOf, answerOf, senderNames, restoreNames, transliterate, PROMPT_VERSION, guardDays, newestTime, finishLine }
+module.exports = { ANSWER_TOKENS, BUDGET_CHARS, IMAGE_CHARS, INSTRUCTIONS, SCHEMA, ERROR_TEXTS, LINE_MAX, textBudget, cutParts, renderPart, requestBody, lineOf, answerOf, senderNames, restoreNames, transliterate, PROMPT_VERSION, guardDays, newestTime, finishLine }

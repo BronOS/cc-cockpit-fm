@@ -12,7 +12,7 @@
 //   prune at once; deleting the same old key twice is harmless.
 // - Claims: before a request a window takes `cl:<hash(source, id, rev)>:<minute>` with the atomic
 //   `increment`; 1 means it is this window's. A claim counts for its minute and the two after it, so it holds at
-//   least 2 minutes (a request takes up to 60 s; one taken at a minute's end must still hold a full minute later)
+//   least 2 minutes (content up to 25 s and a request up to 30 s; one taken at a minute's end must still hold a full minute later)
 //   and at most 3 (a window that died mid-request blocks nobody for long). A claim race at a minute boundary
 //   costs one duplicate request to a free local model. A get then set is not atomic
 //   across windows, so the cost of a lost race is one duplicate request, never a wrong line: both write the same

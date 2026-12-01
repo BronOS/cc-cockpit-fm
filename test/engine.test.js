@@ -3,10 +3,10 @@
 // fake feeds, a scripted fake fm on a real unix socket and a fake clock.
 
 const test = require('node:test')
-const { PROMPT_VERSION } = require('../dist/lib/prompt')
+const { PROMPT_VERSION, ANSWER_TOKENS } = require('../dist/lib/prompt')
 const assert = require('node:assert/strict')
 const { makeWindow, fakeFm, fakeSource, fakeAppStorage, fakeClock, item, until, turns, cleanup, lineAnswer, REAL } = require('./helpers')
-const { RETRY_MS, SOURCE_BACKOFF_MS, REQUEST_MS, CONTENT_GAP_MS } = require('../dist/lib/engine')
+const { RETRY_MS, SOURCE_BACKOFF_MS, REQUEST_MS, HOLD_MS, CONTENT_GAP_MS } = require('../dist/lib/engine')
 const { cacheKey } = require('../dist/lib/cache')
 
 test.afterEach(cleanup)
@@ -315,7 +315,7 @@ test('names: a Cyrillic sender gets a line with the name as written, even when t
   w.dispose()
 })
 
-test('timeouts: a request that times out restarts fm serve (it stays wedged); two count against the item, other items go on meanwhile', async () => {
+test('timeouts: a timed-out request holds this window\'s requests (no restart of fm serve); two count against the item', async () => {
   const fm = fakeFm()
   fm.chat = (body) => (userText(body).startsWith('Title: Title a') ? { hang: true } : lineAnswer('Fine.'))
   const mail = fakeSource('acme.mail', [item('a', 'r1', 30), item('b', 'r1', 20)])
@@ -323,23 +323,77 @@ test('timeouts: a request that times out restarts fm serve (it stays wedged); tw
   await w.collect()
   await until(() => fm.requests.length === 1, 'a asked')
   await w.clock.advance(REQUEST_MS)
-  await until(() => fm.children[0].exited, 'the wedged child restarted')
-  // While a waits for its retry, b is asked on the new child.
-  await w.clock.advance(5000)
-  await until(() => w.annotations().length === 1, 'b annotated')
+  // The generation goes on in the system's inference service whatever fm serve does: no kill, and no request for
+  // b while the hold lasts (it would only queue behind the busy model).
+  await w.clock.advance(HOLD_MS[0] - 1000)
+  assert.equal(fm.children[0].exited, false)
+  assert.equal(w.processes.spawned.length, 1)
+  assert.equal(fm.requests.length, 1)
+  assert.match((await w.status(false)).stdout, /requests held \d+ s more/)
+  await w.clock.advance(1000)
+  await until(() => w.annotations().length === 1, 'b annotated once the hold ended')
   assert.equal(w.annotations()[0].id, 'b')
   // Second timeout on a's content: a's line now comes from title + preview, which also hangs here, twice.
-  for (let i = 0; i < 3; i++) {
-    await w.clock.advance(RETRY_MS[0])
-    await w.clock.advance(REQUEST_MS)
-    await w.clock.advance(10000)
-  }
+  for (let i = 0; i < 60 && !JSON.parse((await w.status()).stdout).counters.noLine.timeout; i++) await w.clock.advance(10000)
   const st = JSON.parse((await w.status()).stdout)
   assert.equal(st.counters.noLine.timeout, 1, JSON.stringify(st.counters))
   const asked = fm.requests.filter((b) => userText(b).startsWith('Title: Title a'))
   assert.deepEqual(asked.map((b) => (userText(b).includes('Preview: ') ? 'preview' : 'content')), ['content', 'content', 'preview', 'preview'])
   assert.equal(w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a')).line, null)
   assert.equal(st.queue, 0)
+  assert.equal(w.processes.spawned.length, 1)
+  w.dispose()
+})
+
+test('timeouts: the hold doubles while requests keep timing out, and an answer resets it', async () => {
+  const fm = fakeFm()
+  let hang = true
+  fm.chat = () => (hang ? { hang: true } : lineAnswer('Fine.'))
+  const mail = fakeSource('acme.mail', [item('a', 'r1', 30), item('b', 'r1', 20), item('c', 'r1', 10)], { features: [] })
+  const w = makeWindow({ fm, sources: [mail] })
+  await w.collect()
+  await until(() => fm.requests.length === 1)
+  await w.clock.advance(REQUEST_MS)
+  assert.equal(JSON.parse((await w.status()).stdout).heldMs, HOLD_MS[0])
+  await w.clock.advance(HOLD_MS[0])
+  await until(() => fm.requests.length === 2, 'the next request after the hold')
+  await w.clock.advance(REQUEST_MS)
+  assert.equal(JSON.parse((await w.status()).stdout).heldMs, HOLD_MS[1])
+  hang = false
+  await w.clock.advance(HOLD_MS[1])
+  await until(() => w.annotations().length >= 1, 'an answer')
+  // The streak ended with the answer: a later timeout holds for the first step again.
+  hang = true
+  w.set.emit('acme.mail', 'item', item('d', 'r1', 40))
+  await until(() => fm.requests.some((b) => userText(b).startsWith('Title: Title d')), 'd asked')
+  await w.clock.advance(REQUEST_MS)
+  assert.equal(JSON.parse((await w.status()).stdout).heldMs, HOLD_MS[0])
+  w.dispose()
+})
+
+test('runaway: an answer at the token cap is never a line; content goes to title + preview at once, then "no line"', async () => {
+  const fm = fakeFm()
+  const capped = () => {
+    const a = lineAnswer('Dana Dana Dana Dana', true)
+    a.json.usage.completion_tokens = ANSWER_TOKENS
+    return a
+  }
+  fm.chat = (body) => (userText(body).startsWith('Title: Title a') ? capped() : lineAnswer('Fine.'))
+  const mail = fakeSource('acme.mail', [item('a', 'r1', 30), item('b', 'r1', 20)])
+  const w = makeWindow({ fm, sources: [mail] })
+  await w.collect()
+  await until(async () => JSON.parse((await w.status()).stdout).counters.noLine.runaway === 1, 'a given up for this rev')
+  await w.clock.advance(CONTENT_GAP_MS)
+  await until(() => w.annotations().length === 1, 'b annotated')
+  // Asked once from content, once from title + preview, never retried as it was (it runs away again at temperature 0).
+  await w.clock.advance(RETRY_MS[2] * 2)
+  const asked = fm.requests.filter((b) => userText(b).startsWith('Title: Title a'))
+  assert.deepEqual(asked.map((b) => (userText(b).includes('Preview: ') ? 'preview' : 'content')), ['content', 'preview'])
+  assert.equal(w.ctx.appStorage.map.get(cacheKey('acme.mail', 'a')).line, null)
+  assert.deepEqual(w.annotations().map((x) => x.id), ['b'])
+  const st = JSON.parse((await w.status()).stdout)
+  assert.equal(st.lastError.category, 'runaway')
+  assert.equal(st.heldMs, 0, 'a runaway is the item\'s, never a hold')
   w.dispose()
 })
 

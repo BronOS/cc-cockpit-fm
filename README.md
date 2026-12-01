@@ -28,8 +28,9 @@ Plain JavaScript, no build step. `npm test` runs the unit tests (node:test, no d
   has no sign-in. Ready once `GET /health` reports the `system` model available (every 2 s for 30 s after a
   start, then every 5 minutes; after a failed check the next one comes 2 s later). A child that exits restarts
   after 2 s, doubling to 5 minutes; one that answered before and then fails 3 checks in a row (wedged) is killed
-  and restarted the same way. A chat request that times out (60 s) restarts it at once: measured, fm serve stays
-  wedged for every later request after one that never answers, while `/health` still answers. Socket folders of
+  and restarted the same way. A chat request that times out gets a health check at once, never a restart: the
+  model runs in macOS's inference service, one generation at a time for the whole Mac, and a closed connection or a
+  killed fm serve does not stop a generation (measured: the model stayed hung 12 minutes after a restart). Socket folders of
   windows that are gone are swept at start: real folders owned by you only, never a link or another user's.
 - **No Inbox, no work**: nothing starts until a collector calls `snapshot()` of `inbox-annotate`. That call is
   remembered in the project's storage ("armed") as 3 lives, so after a reload FM starts at once and sends Inbox a
@@ -39,19 +40,29 @@ Plain JavaScript, no build step. `npm test` runs the unit tests (node:test, no d
 - **The queue**: every source's items (its `snapshot()` on join, then `item`, `gone`, `sync`), newest first, one
   model request at a time. A newer rev replaces a queued one; `gone`, an item missing from an ok `sync` and a
   source leaving clear the line.
-- **The request**: `POST /v1/chat/completions` with `"model": "system"`, `"stream": false`, temperature 0 and a
-  JSON schema `{ line, needsReply }`; up to 4 pictures as `data:` URLs. Text is cut to about 6K tokens, estimated
+- **The request**: `POST /v1/chat/completions` with `"model": "system"`, `"stream": false`, temperature 0,
+  `max_completion_tokens: 120` (fm serve ignores `max_tokens`) and a JSON schema `{ needsReply, line }` with
+  `x-order` putting `needsReply` first; up to 4 pictures as `data:` URLs. Text is cut to about 6K tokens, estimated
   at 2 characters a token (measured: English 5, Russian 3.1, links and hex 1.7): the thread's opening (at most a
   quarter), then the newest messages, the newest one whole. A context overflow is asked once more with half the
-  text.
+  text. The 30 s deadline is room to queue behind other users of the model (other windows, `fm respond`): a capped
+  answer takes 1 to 3 s.
+- **Runaways**: on some items the model writes a field and never moves on to the next one (measured on macOS
+  27.2.1, independent of temperature, the same every time for a given prompt). Uncapped it runs about 3 minutes,
+  ends in the context-size error and blocks the Mac's on-device model meanwhile; with free text first it hit a
+  thread with "tomorrow" and a Georgian sender. The cap ends one in about 2 s as an HTTP 200 with fields cut or
+  missing (the field being written is left out with the ones after it), and the boolean first leaves only the line to
+  run away in. An answer at the cap (`usage.completion_tokens`) or missing a field is never a line: a content item goes to title + preview at once, a title + preview one is
+  "no line" (`runaway`) for that rev. Never asked again as it was, since it would run away again.
 - **The answer**: the line cut to 200 characters and one line, with zero-width and direction characters taken
   out; `needsReply: true` adds the label `needs-reply` (usable in Inbox rules). A guardrail, a refusal, an empty
   answer or unreadable message content is "no line" for that rev and never asked again. Other errors (a 200 with no
   usable choice, an answer over 1 MiB included) are retried at 1, 5 and 30 minutes; content that keeps failing
-  falls back to title and preview. A request that times out counts against the item: retried at 1 minute, the
+  falls back to title and preview. A request that times out holds this window's requests for 1 minute, doubling to 5
+  while they keep timing out (an answer ends the streak): the abandoned generation still runs, and more requests
+  would only queue behind it. It also counts against the item: retried at 1 minute behind the other items, the
   second moves a content item to title + preview at once, and a preview request that times out twice is "no line"
-  (`timeout`) for that rev, so one item never holds the queue; other items are worked while it waits. Paused is
-  checked right before every request.
+  (`timeout`) for that rev, so one item never holds the queue. Paused is checked right before every request.
 - **Dates**: the model sees no date or time at all (headers are the sender and `(you)` only), and never today's
   date: a cached line would be right only on the day it was made. Measured on macOS 27.2.1, the model cannot count
   days, and with stamps in the headers it copied one as a deadline. It is told to keep the sender's own words for
@@ -65,7 +76,9 @@ Plain JavaScript, no build step. `npm test` runs the unit tests (node:test, no d
   name ("Dmitrii") comes back too. A word the item already holds in Latin (another sender called Oleg) is not put
   back alone, and stays readable Latin. Japanese kana and Thai names go as written (measured: the model writes
   them as given). Chinese and kanji names keep a placeholder: raw, they hang the model when the text is Russian. Names in other non-Latin scripts go as "Sender A", "Sender B" and are put back whole. Measured on macOS 27.2.1: asked to start its line with a Cyrillic, Greek, Georgian or Devanagari name
-  under the JSON schema, the model never answers (Latin names answer in about 1 s).
+  under the JSON schema, the model never answers (Latin names answer in about 1 s). Those hangs were measured with the
+  line generated first and no cap, and are probably the runaway above (the Georgian case answers with `needsReply`
+  first); whether the table and placeholders are still needed has not been measured again.
 - **Content**: each part is cut to 10,000 characters, then the thread to 50,000 (the oldest parts go, never the
   first or the newest). A source with nothing to read (`parts: []`) gets its line from title + preview at once;
   with pictures that line still counts as content (the model saw them), so turning the source's sharing off
@@ -94,7 +107,7 @@ Status is this window's, from memory: it never waits on the model.
 | Key | Meaning |
 |---|---|
 | `model.state` | `idle` (no collector has asked: no Inbox in this window), `starting` (spawned or restarting, not yet answering), `ready`, `notReady` (fm serve answers but the model is not available), `license` (fm exited 69: run `sudo fm license`), `noFm` (`fm` cannot run here), `noProcesses` (an app without `ctx.processes`), `error` (no socket folder could be made, or the host refused the spawn for another reason: tried again in 5 minutes) |
-| `model.reason` | why, one line, or null: macOS's reason from `/health` (`assetIsNotReady`), `restarting`, `no socket`, `not answering` (a check failed; three in a row restart a child that answered before), `restarting: a request timed out`, `this plugin runs too many processes`, `the host refused to start fm serve` |
+| `model.reason` | why, one line, or null: macOS's reason from `/health` (`assetIsNotReady`), `restarting`, `no socket`, `not answering` (a check failed; three in a row restart a child that answered before), `this plugin runs too many processes`, `the host refused to start fm serve` |
 | `model.pid` | the `fm serve` child's pid, or null when none runs |
 | `model.restarts` | restarts after an exit since this window started |
 | `paused` | the Paused setting |
@@ -102,15 +115,16 @@ Status is this window's, from memory: it never waits on the model.
 | `items` | items this window's feeds hold |
 | `annotations` | lines this window shows now (current rev, a fitting basis) |
 | `queue` | items waiting for a cache read or a model request |
+| `heldMs` | how long requests stay held after a timeout, 0 when they are not |
 | `cacheLines` | entries in the app-wide cache (all windows), from the last count; null before the first |
 | `counters.requests` | model requests sent (an overflow retry counts twice) |
 | `counters.cacheHits` | items answered from the cache without a request |
 | `counters.lines.content`, `.preview` | lines made from full content, from title + preview |
-| `counters.noLine.<why>` | answers that made no line, final for that rev: `guardrail`, `refusal`, `filter` (content filter), `empty`, `bad` (unreadable), `overflow` (still too long at half), `timeout` (title + preview timed out twice) |
+| `counters.noLine.<why>` | answers that made no line, final for that rev: `guardrail`, `refusal`, `filter` (content filter), `empty`, `bad` (unreadable), `overflow` (still too long at half), `runaway` (title + preview ran to the token cap), `timeout` (title + preview timed out twice) |
 | `counters.contentNulls` | `content` calls that gave nothing usable (null, a failure, a wrong rev) |
 | `counters.overflowRetries` | requests asked again with half the text |
 | `counters.claimsLost` | items another window was already asking for |
-| `lastError` | null, or `{ category, code, at }`: `category` is `socket`, `timeout`, `http` (with `code`, the HTTP status; 200 for an answer with no usable choice), `tooBig` (an answer over 1 MiB), `content`, `contentTimeout`, `cache` or `internal`; `at` in ms. Never fm's own text |
+| `lastError` | null, or `{ category, code, at }`: `category` is `socket`, `timeout`, `runaway` (an answer at the token cap), `http` (with `code`, the HTTP status; 200 for an answer with no usable choice), `tooBig` (an answer over 1 MiB), `content`, `contentTimeout`, `cache` or `internal`; `at` in ms. Never fm's own text |
 
 Counters count since this window's FM started.
 
@@ -129,10 +143,11 @@ picture or the model's own error text. A failed call of another plugin is logged
   (FM closes its stdin at once anyway, for the license prompt). The next start's sweep removes the orphan's
   socket folder, so nobody can reach it, but not the process: `pkill -f 'fm serve --socket'` ends it. Read from
   the host's code (`src/host/shutdown.ts`), not run.
-- **A request that hangs costs up to 60 s** before FM restarts fm serve; the queue waits that long (one request at
-  a time). The model also hangs on some Latin names with some texts (measured: a Russian preview with "Ivan
-  Petrov" or "Dmitrii Orlov" hangs, with "Dmitry Orlov" or "John Smith" it answers): such an item ends as
-  `noLine.timeout` after two timeouts. The model may shorten a placeholder ("A" for "Sender A"), which then
+- **A request that hangs costs 30 s and a hold of at least a minute**; nothing can stop the generation behind it,
+  and another client's uncapped runaway (an older FM in another window, `fm respond`) blocks the model for about 3
+  minutes. Some items run away whatever FM does (measured before the cap: a Russian preview with "Ivan Petrov" or
+  "Dmitrii Orlov", not with "Dmitry Orlov" or "John Smith"); not measured again with `needsReply` first and the
+  cap, they should end in seconds, as a line or as `noLine.runaway`. The model may shorten a placeholder ("A" for "Sender A"), which then
   stays in the line.
 
 ## Tests

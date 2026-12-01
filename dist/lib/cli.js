@@ -36,7 +36,7 @@ function text(st) {
   return [
     `model: ${model}`,
     `paused: ${st.paused ? 'yes (no requests, no lines shown)' : 'no'}`,
-    `this window: ${st.items} items, ${st.annotations} lines shown, queue ${st.queue}`,
+    `this window: ${st.items} items, ${st.annotations} lines shown, queue ${st.queue}${st.heldMs > 0 ? `, requests held ${Math.ceil(st.heldMs / 1000)} s more (a request timed out)` : ''}`,
     `cache: ${st.cacheLines === null ? 'not counted yet' : `${st.cacheLines} entries`} (app-wide)`,
     `requests ${c.requests}, cache hits ${c.cacheHits}, lines from content ${c.lines.content}, from preview ${c.lines.preview}, overflow retries ${c.overflowRetries}`,
     `no line: ${noLine}; content nulls ${c.contentNulls}; claims lost to another window ${c.claimsLost}`,

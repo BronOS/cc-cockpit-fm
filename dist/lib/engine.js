@@ -9,9 +9,12 @@
 //
 // The queue is worked newest `time` first, one entry at a time:
 //   1. the cache (another window may have answered): a hit is used without a request, model ready or not;
-//   2. with the model ready, a claim, the cache once more, then content (when the source has the feature,
-//      raced at 25 s) or title + preview, then one request (60 s);
-//   3. the answer: a line, "no line" (final for that rev), an overflow (once more at half), or a retry.
+//   2. with the model ready and no hold, a claim, the cache once more, then content (when the source has the
+//      feature, raced at 25 s) or title + preview, then one request (30 s);
+//   3. the answer: a line, "no line" (final for that rev), an overflow (once more at half), a runaway (content
+//      goes to title + preview at once, title + preview is "no line"), or a retry.
+// A request that times out holds every request of this window for 1 minute, doubling to 5 while they keep timing
+// out: the abandoned generation still runs in the Mac's one on-device model, so asking on would only queue more.
 // Retries of an item are at 1, 5 and 30 minutes; after them a content-based item goes the title + preview way
 // (cached as `basis: 'preview', fallback: true`), a preview-based one waits for its next rev. Three
 // content nulls in a row from one source back that source off 5 minutes.
@@ -26,7 +29,13 @@ const { keyOf, realClock, withTimeout, why } = require('./util')
 
 const RETRY_MS = Object.freeze([60000, 5 * 60000, 30 * 60000])
 const CONTENT_MS = 25000
-const REQUEST_MS = 60000
+// The answer is capped (prompt.js ANSWER_TOKENS), so a request takes 1 to 3 s; the rest of the 30 s is room to queue
+// behind other users of the Mac's one on-device model (every window has its own fm serve on it; a 13 s answer was
+// measured behind another window's queue). Closing the connection does not stop a generation, so a timeout that came
+// too soon would only add work to that queue.
+const REQUEST_MS = 30000
+// After a timeout no request of this window goes out for HOLD_MS[n], n the timeouts in a row (the last one repeats).
+const HOLD_MS = Object.freeze([60000, 2 * 60000, 5 * 60000])
 const SOURCE_NULLS = 3
 const SOURCE_BACKOFF_MS = 5 * 60000
 const LOSER_WAIT_MS = 15000
@@ -71,6 +80,9 @@ function createEngine(deps) {
   const gaveUp = new Map()
   const counters = { requests: 0, cacheHits: 0, lines: { content: 0, preview: 0 }, noLine: {}, contentNulls: 0, overflowRetries: 0, claimsLost: 0 }
   let lastError = null
+  /** No model request before this time (a timeout's hold), and the timeouts in a row that set it. */
+  let holdUntil = 0
+  let holdStreak = 0
   let collected = false
   let busy = false
   let wakeTimer = null
@@ -213,7 +225,10 @@ function createEngine(deps) {
     const now = clock.now()
     let best = null
     let soonest = Infinity
-    const ready = deps.serve.ready()
+    // A hold stops requests, not cache looks.
+    const held = holdUntil > now
+    const ready = deps.serve.ready() && !held
+    if (held && queue.size > 0) soonest = holdUntil
     for (const q of queue.values()) {
       if (!q.looked) {
         if (!best || best.looked || q.time > best.time) best = q
@@ -347,12 +362,26 @@ function createEngine(deps) {
       }
       let outcome = await ask(q, input)
       if (outcome.kind === 'later') return // the server's trouble, not the item's: waits for ready
-      if (outcome.kind === 'timeout') {
+      if (outcome.kind === 'runaway') {
+        // The answer ran to the token cap. Asked again the same way it runs away again (temperature 0, and measured
+        // 13 times in 13 on one prompt), so it is never retried as it was: a content request goes to title + preview
+        // at once, a title + preview one is "no line" for this rev (cached, so other windows do not ask it either).
+        if (!live(q)) return
+        if (basis === 'content') {
+          q.fallback = true
+          q.attempts = 0
+          q.notBefore = 0
+          return
+        }
+        outcome = { kind: 'noLine', why: 'runaway' }
+      }      if (outcome.kind === 'timeout') {
         // A request that never answers counts against the item, so one item can never hold the queue: the first
-        // is retried at 1 minute (other items go on meanwhile), the second moves a content item to title +
+        // is retried at 1 minute (other items go on once the hold ends), the second moves a content item to title +
         // preview at once, and a preview request that times out twice is "no line" for this rev.
         if (!live(q)) return
         q.timeouts = (q.timeouts || 0) + 1
+        // Behind the other items once the hold ends (its retry is due then too, and as the newest it would go first).
+        q.back = true
         // Its own schedule: 1 minute, whatever other retries came before.
         if (q.timeouts < 2) return void (q.notBefore = clock.now() + RETRY_MS[0])
         q.timeouts = 0
@@ -442,10 +471,13 @@ function createEngine(deps) {
         }
         if (e && e.timeout) {
           noteError('timeout')
-          // A request that never answers leaves fm serve wedged for every later one while /health still answers
-          // (measured): restart it now. An owner without restart() gets a check at once.
-          if (typeof deps.serve.restart === 'function') deps.serve.restart()
-          else deps.serve.trouble()
+          // The model is busy elsewhere (another client's runaway runs about 3 minutes) or fm serve is stuck. Not a
+          // restart: the generation runs in the system's inference service, and measured, the model stayed hung for
+          // 12 minutes after fm serve was restarted. A hold instead, and a health check now: a fm serve that stopped
+          // answering is restarted by its own checks (serve.js).
+          holdUntil = clock.now() + HOLD_MS[Math.min(holdStreak, HOLD_MS.length - 1)]
+          holdStreak++
+          deps.serve.trouble()
           return { kind: 'timeout' }
         }
         noteError('socket')
@@ -456,6 +488,7 @@ function createEngine(deps) {
         return q.socketFails >= 2 ? { kind: 'retry' } : { kind: 'later' }
       }
       q.socketFails = 0
+      holdStreak = 0
       // The model read non-Latin sender names in Latin letters or as placeholders (lib/prompt.js): the real names go back in before
       // the line is cut.
       const a = answerOf(res.status, res.json, (raw) => finishLine(raw, input))
@@ -467,6 +500,7 @@ function createEngine(deps) {
         return { kind: 'noLine', why: 'overflow' }
       }
       if (a.kind === 'retry') noteError('http', a.code)
+      if (a.kind === 'runaway') noteError('runaway')
       return a
     }
     return { kind: 'noLine', why: 'overflow' }
@@ -515,7 +549,7 @@ function createEngine(deps) {
       emit('sync', { annotations: paused() ? [] : current() })
       wake()
     },
-    status: () => ({ collected, queue: queue.size, items: items.size, annotations: current().length, counters: JSON.parse(JSON.stringify(counters)), lastError }),
+    status: () => ({ collected, queue: queue.size, items: items.size, annotations: current().length, heldMs: Math.max(0, holdUntil - clock.now()), counters: JSON.parse(JSON.stringify(counters)), lastError }),
     dispose() {
       disposed = true
       if (wakeTimer !== null) clock.clearTimeout(wakeTimer)
@@ -523,4 +557,4 @@ function createEngine(deps) {
   }
 }
 
-module.exports = { createEngine, fits, RETRY_MS, CONTENT_MS, REQUEST_MS, SOURCE_NULLS, SOURCE_BACKOFF_MS, LOSER_WAIT_MS, CONTENT_GAP_MS }
+module.exports = { createEngine, fits, RETRY_MS, CONTENT_MS, REQUEST_MS, HOLD_MS, SOURCE_NULLS, SOURCE_BACKOFF_MS, LOSER_WAIT_MS, CONTENT_GAP_MS }
